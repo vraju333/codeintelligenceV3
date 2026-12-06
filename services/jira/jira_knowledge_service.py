@@ -4,7 +4,10 @@ import hashlib
 from pathlib import Path
 
 from langchain_core.documents import Document
-from langchain_community.vectorstores import FAISS
+from services.retrieval.vector_store import PgVectorStore, VectorDocument, StaleIndexError
+from database import engine
+from services.jira.hybrid_rank import fuse
+import json
 from langchain_huggingface import HuggingFaceEmbeddings
 from sqlalchemy.orm import Session
 
@@ -17,7 +20,7 @@ class JiraKnowledgeService:
     """Project-isolated local JIRA knowledge base.
 
     DB rows are filtered by the active project and every project gets its own
-    FAISS index directory.  This prevents a Java/Python or project A/project B
+    pgvector collection.  This prevents a Java/Python or project A/project B
     JIRA from being returned for the wrong project when a relational DB is
     shared by multiple CodeIntelligence engines.
     """
@@ -27,8 +30,6 @@ class JiraKnowledgeService:
         self.embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2"
         )
-        self.vector_store: FAISS | None = None
-        self.loaded_project_path: str | None = None
 
     @staticmethod
     def _active_project_path() -> str:
@@ -39,32 +40,6 @@ class JiraKnowledgeService:
             return str(Path(value).expanduser().resolve())
         except Exception:
             return value
-
-    def _index_path(self, project_path: str) -> Path:
-        # Human-readable folder plus a short path hash so identical project
-        # folder names in different locations never share an index.
-        name = Path(project_path).name or "project"
-        digest = hashlib.sha256(project_path.lower().encode("utf-8")).hexdigest()[:12]
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-        return self.index_root / f"{safe_name}-{digest}"
-
-    def _ensure_loaded(self, project_path: str) -> None:
-        if self.loaded_project_path == project_path and self.vector_store is not None:
-            return
-
-        self.vector_store = None
-        self.loaded_project_path = project_path
-        index_path = self._index_path(project_path)
-        if not (index_path / "index.faiss").exists():
-            return
-        try:
-            self.vector_store = FAISS.load_local(
-                str(index_path),
-                self.embeddings,
-                allow_dangerous_deserialization=True,
-            )
-        except Exception:
-            self.vector_store = None
 
     def save_and_index(
         self,
@@ -82,10 +57,7 @@ class JiraKnowledgeService:
         if len(requirement) < 3:
             raise ValueError("Requirement is required")
 
-        try:
-            project_path = PythonScannerService().scan().project_path
-        except Exception:
-            project_path = self._active_project_path()
+        project_path = self._active_project_path()
 
         # Project + JIRA ID is the logical identity. Never update a JIRA row
         # that belongs to another project just because its key matches.
@@ -132,85 +104,42 @@ class JiraKnowledgeService:
         )
         return [self._to_dict(row) for row in rows]
 
-    def rebuild_index(self, db: Session, project_path: str | None = None) -> dict:
+    def _snapshot(self, db, project_path):
+        rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path == project_path).order_by(JiraKnowledge.id).all()
+        payload = [(str(r.id), f"JIRA: {r.jira_id}\nTitle: {r.title or ''}\nRequirement: {r.requirement}", self._to_dict(r)) for r in rows]
+        revision = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        store = PgVectorStore(engine, "jira_knowledge", project_path)
+        store.ensure_schema()
+        return store, payload, revision
+
+    def _publish(self, store, payload, revision):
+        vectors = self.embeddings.embed_documents([p[1] for p in payload]) if payload else []
+        if len(vectors) != len(payload):
+            raise ValueError("JIRA embedding count mismatch")
+        store.replace([VectorDocument(i, body, meta, v) for (i,body,meta),v in zip(payload,vectors)], revision)
+
+    def rebuild_index(self, db, project_path=None):
         project_path = project_path or self._active_project_path()
-        rows = (
-            db.query(JiraKnowledge)
-            .filter(JiraKnowledge.project_path == project_path)
-            .order_by(JiraKnowledge.id)
-            .all()
-        )
-        if not rows:
-            self.vector_store = None
-            self.loaded_project_path = project_path
-            return {"documents": 0, "status": "EMPTY", "project_path": project_path}
+        store, payload, revision = self._snapshot(db, project_path)
+        self._publish(store,payload,revision)
+        return dict(documents=len(payload),status="INDEXED" if payload else "EMPTY",project_path=project_path,index_path="pgvector:jira_knowledge")
 
-        documents = []
-        for row in rows:
-            text = "\n".join(filter(None, [
-                f"JIRA: {row.jira_id}",
-                f"Title: {row.title}" if row.title else None,
-                f"Requirement: {row.requirement}",
-                f"Project: {row.project_path}" if row.project_path else None,
-            ]))
-            documents.append(Document(
-                page_content=text,
-                metadata={
-                    "jira_id": row.jira_id,
-                    "title": row.title or "",
-                    "project_path": row.project_path or "",
-                },
-            ))
-
-        self.vector_store = FAISS.from_documents(documents, self.embeddings)
-        self.loaded_project_path = project_path
-        index_path = self._index_path(project_path)
-        index_path.mkdir(parents=True, exist_ok=True)
-        self.vector_store.save_local(str(index_path))
-        return {
-            "documents": len(documents),
-            "status": "INDEXED",
-            "project_path": project_path,
-            "index_path": str(index_path),
-        }
-
-    def search(self, db: Session, query: str, top_k: int = 5) -> list[dict]:
-        query = (query or "").strip()
-        if not query:
+    def search(self, db, query, top_k=5):
+        if not query.strip() or top_k < 1:
             return []
-
-        project_path = self._active_project_path()
-        self._ensure_loaded(project_path)
-        if self.vector_store is None:
-            self.rebuild_index(db, project_path=project_path)
-        if self.vector_store is None:
+        store,payload,revision = self._snapshot(db,self._active_project_path())
+        if not payload:
             return []
-
-        # Ask FAISS for extra candidates, then still enforce project identity
-        # at both metadata and DB levels as defense in depth.
-        matches = self.vector_store.similarity_search_with_score(query, k=max(top_k * 3, top_k))
-        results = []
-        for doc, score in matches:
-            if str(doc.metadata.get("project_path") or "") != project_path:
-                continue
-            jira_id = doc.metadata.get("jira_id")
-            row = (
-                db.query(JiraKnowledge)
-                .filter(
-                    JiraKnowledge.jira_id == jira_id,
-                    JiraKnowledge.project_path == project_path,
-                )
-                .first()
-            )
-            if not row:
-                continue
-            results.append({
-                **self._to_dict(row),
-                "similarity_score": float(score),
-                "matched_by": "JIRA_RAG",
-            })
-            if len(results) >= top_k:
-                break
+        embedding = self.embeddings.embed_query(query)
+        try:
+            hits = store.search(embedding,min(len(payload), max(20, top_k*3)),revision)
+        except StaleIndexError:
+            self._publish(store,payload,revision)
+            hits = store.search(embedding,min(len(payload), max(20, top_k*3)),revision)
+        results = fuse(query,payload,hits,top_k)
+        distances = {h.id:h.score for h in hits}
+        for result in results:
+            result["similarity_score"] = distances.get(str(result["id"]))
         return results
 
     @staticmethod

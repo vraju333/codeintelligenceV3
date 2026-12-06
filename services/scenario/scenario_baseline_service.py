@@ -280,8 +280,8 @@ class ScenarioBaselineService:
         class_names = set(self._normalize_list(scenario.involved_classes))
         class_names.update(self._flow_classes(endpoint_flow))
         class_names.update(self._flow_classes(latest.endpoint_flow))
-        project_path = Path(settings.JAVA_PROJECT_PATH).resolve()
-        current_source = self._read_relevant_java_sources(
+        project_path = Path(settings.PYTHON_PROJECT_PATH).resolve()
+        current_source = self._read_relevant_python_sources(
             project_path=project_path, class_names=class_names
         )
         previous, _ = unpack(latest_snapshot.source_snapshot)
@@ -838,8 +838,8 @@ class ScenarioBaselineService:
         class_names.update(self._flow_classes(endpoint_flow))
         class_names.update(self._flow_classes(latest.endpoint_flow))
 
-        project_path = Path(settings.JAVA_PROJECT_PATH).resolve()
-        current_source = self._read_relevant_java_sources(
+        project_path = Path(settings.PYTHON_PROJECT_PATH).resolve()
+        current_source = self._read_relevant_python_sources(
             project_path=project_path,
             class_names=class_names
         )
@@ -892,12 +892,12 @@ class ScenarioBaselineService:
         """
         Persist the source state that belongs to a baseline version.
 
-        Store a complete Java-source inventory so changing flow membership
+        Store a complete Python-source inventory so changing flow membership
         cannot masquerade as source-file additions or deletions.
         """
         try:
             project_path = Path(
-                settings.JAVA_PROJECT_PATH
+                settings.PYTHON_PROJECT_PATH
             ).resolve()
 
             snapshot = capture_sources(project_path)
@@ -966,36 +966,17 @@ class ScenarioBaselineService:
         return classes
 
 
-    def _read_relevant_java_sources(
+    def _read_relevant_python_sources(
         self,
         project_path: Path,
         class_names: set[str]
     ) -> dict:
-        result = {}
-
-        if not project_path.exists():
-            return result
-
-        wanted = {
-            str(name).split(".")[-1]
-            for name in class_names
-            if name
-        }
-
-        for java_file in project_path.rglob("*.java"):
-            if any(part in EXCLUDED for part in java_file.relative_to(project_path).parts):
-                continue
-            if wanted and java_file.stem not in wanted:
-                continue
-
-            try:
-                relative = java_file.relative_to(project_path).as_posix()
-                with java_file.open(encoding="utf-8", newline="") as stream:
-                    result[relative] = stream.read()
-            except Exception:
-                continue
-
-        return result
+        snapshot = capture_sources(project_path)
+        if not snapshot["complete"]:
+            raise ValueError("Cannot compare an incomplete Python source snapshot")
+        wanted = {str(name).split(".")[-1] for name in class_names if name}
+        return {path: text for path, text in snapshot["files"].items()
+                if not wanted or Path(path).stem in wanted}
 
 
     def _git_root(

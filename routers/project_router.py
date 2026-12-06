@@ -69,3 +69,70 @@ def select_project(request: ProjectPathRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+# Python historical evidence endpoints; independent of the active scanner state.
+import threading
+import re
+from pathlib import Path
+from services.agent import compact_history_index as history
+from services.agent.history_index import git, refs
+from services.agent.python_history_search import search as search_history
+
+_history_jobs = {}
+_history_lock = threading.Lock()
+
+
+def _history_project(raw):
+    path = Path(raw).resolve()
+    registered = service.list_projects()['projects']
+    if not any(Path(p['path']).resolve() == path for p in registered):
+        raise HTTPException(400, 'Register the project first')
+    try:
+        if Path(git(path, 'rev-parse', '--show-toplevel').strip()).resolve() != path:
+            raise ValueError('Not repository root')
+    except Exception:
+        raise HTTPException(400, 'Project must be a Git repository root')
+    return path
+
+
+def _history_worker(project, key):
+    try:
+        reused = history.build(project)
+        result = {'status':'READY','provider':history.PROVIDER,'reused':reused}
+    except Exception as exc:
+        import logging
+        logging.exception('Python history sync failed')
+        result = {'status':'FAILED','error_type':type(exc).__name__}
+    with _history_lock:
+        _history_jobs[key] = result
+
+
+@router.post('/history-sync')
+def start_history_sync(request: ProjectPathRequest):
+    project = _history_project(request.project_path)
+    key = history.selected_location(project)
+    with _history_lock:
+        if _history_jobs.get(key, {}).get('status') == 'RUNNING':
+            return dict(_history_jobs[key])
+        _history_jobs[key] = {'status':'RUNNING','provider':history.PROVIDER}
+        threading.Thread(target=_history_worker,args=(project,key),daemon=True).start()
+        return dict(_history_jobs[key])
+
+
+@router.get('/history-sync')
+def history_sync_status(project_path: str):
+    project = _history_project(project_path)
+    with _history_lock:
+        return dict(_history_jobs.get(history.selected_location(project), {'status':'NOT_STARTED'}))
+
+
+@router.get('/history-search')
+def historical_search(project_path: str, symbol: str, page: int = 1, jira_only: bool = False, logical: bool = True):
+    project = _history_project(project_path)
+    if page < 1 or len(symbol)>200 or not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',symbol):
+        raise HTTPException(400,'Invalid symbol or page')
+    with _history_lock:
+        if _history_jobs.get(history.selected_location(project),{}).get('status')=='RUNNING':
+            raise HTTPException(409,'History indexing is running')
+    return search_history(project,symbol,page,jira_only,logical)

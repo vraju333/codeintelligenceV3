@@ -35,7 +35,7 @@ class OperationBaselineService(ScenarioBaselineService):
         return value if value != "/" else "/"
 
     def _project_path(self) -> str:
-        raw = getattr(settings, "PYTHON_PROJECT_PATH", None) or getattr(settings, "JAVA_PROJECT_PATH", None)
+        raw = getattr(settings, "PYTHON_PROJECT_PATH", None) or getattr(settings, "PYTHON_PROJECT_PATH", None)
         if not raw:
             raise RuntimeError("PYTHON_PROJECT_PATH is not configured")
         return str(Path(raw).expanduser().resolve())

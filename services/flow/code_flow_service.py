@@ -7,11 +7,11 @@ from config import settings
 class CodeFlowService:
 
     def __init__(self):
-        self.project_path = settings.JAVA_PROJECT_PATH
+        self.project_path = settings.PYTHON_PROJECT_PATH
 
         if not self.project_path:
             raise RuntimeError(
-                "JAVA_PROJECT_PATH is not configured"
+                "PYTHON_PROJECT_PATH is not configured"
             )
 
         self.root = Path(self.project_path)

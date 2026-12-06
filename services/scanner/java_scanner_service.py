@@ -26,12 +26,12 @@ class JavaScannerService:
     )
 
     def scan(self) -> ScanResponse:
-        project_path = settings.JAVA_PROJECT_PATH
+        project_path = settings.PYTHON_PROJECT_PATH
 
         if not project_path:
             raise HTTPException(
                 status_code=500,
-                detail="JAVA_PROJECT_PATH is not configured in .env"
+                detail="PYTHON_PROJECT_PATH is not configured in .env"
             )
 
         root = Path(project_path)

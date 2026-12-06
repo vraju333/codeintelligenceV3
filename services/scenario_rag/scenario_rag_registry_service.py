@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.documents import Document
-from langchain_community.vectorstores import FAISS
+from threading import RLock
+from sqlalchemy import create_engine
+from services.retrieval.vector_store import PgVectorStore, VectorDocument, StaleIndexError
 from langchain_huggingface import HuggingFaceEmbeddings
 from rank_bm25 import BM25Okapi
 from sqlalchemy.orm import Session
@@ -38,7 +40,7 @@ class ScenarioRagRegistryService:
     Retrieval combines:
       1. exact/symbol evidence,
       2. BM25 lexical ranking,
-      3. MiniLM embeddings stored in FAISS.
+      3. MiniLM embeddings stored in PGVECTOR.
 
     Release and test-baseline knowledge are indexed as separate documents so a
     GPA query can retrieve STUDENT_UPDATE without also presenting EMPLOYEE_UPDATE.
@@ -60,12 +62,13 @@ class ScenarioRagRegistryService:
         )
         self.index_root = Path("scenario_rag_indexes")
         self._documents_by_project: dict[str, list[ScenarioRegistryDocument]] = {}
-        self._vector_by_project: dict[str, FAISS] = {}
+        self._pg_engine = None
+        self._vector_lock = RLock()
 
     def _active_project_path(self) -> str:
         value = (
             getattr(settings, "PYTHON_PROJECT_PATH", None)
-            or getattr(settings, "JAVA_PROJECT_PATH", None)
+            or getattr(settings, "PYTHON_PROJECT_PATH", None)
             or ""
         )
         value = str(value).strip()
@@ -88,7 +91,7 @@ class ScenarioRagRegistryService:
             "project_path": project_path,
             "documents": len(documents),
             "document_types": dict(counts),
-            "index_type": "HYBRID_EXACT_BM25_FAISS",
+            "index_type": "HYBRID_EXACT_BM25_PGVECTOR",
         }
 
     def search(self, db: Session, query: str, top_k: int = 10) -> dict:
@@ -215,7 +218,7 @@ class ScenarioRagRegistryService:
             "project_path": project_path,
             "total_matches": len(results),
             "candidate_documents": len(documents),
-            "retrieval": "HYBRID_EXACT_BM25_FAISS",
+            "retrieval": "HYBRID_EXACT_BM25_PGVECTOR",
             "historical_answer": historical_answer,
             "results": results,
         }
@@ -780,55 +783,45 @@ class ScenarioRagRegistryService:
             for document, score in zip(documents, raw_scores)
         }
 
+    def _primary(self, project_path):
+        if self._pg_engine is None:
+            url = settings.POSTGRES_DATABASE_URL
+            if not url or not url.startswith("postgresql"):
+                raise ValueError("PostgreSQL URL required for Scenario Registry")
+            self._pg_engine = create_engine(url, pool_pre_ping=True)
+        scope = str(project_path).replace("\\", "/").lower().rstrip("/")
+        return PgVectorStore(self._pg_engine, "scenario_registry", scope)
+
+    @staticmethod
+    def _revision(documents):
+        payload = [(d.document_id, d.text, d.metadata) for d in documents]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
     def _build_vector_index(self, project_path, documents):
-        if not documents:
-            self._vector_by_project.pop(project_path, None)
-            return
-        lc_docs = [
-            Document(page_content=d.text, metadata={"document_id": d.document_id})
-            for d in documents
-        ]
-        store = FAISS.from_documents(lc_docs, self.embeddings)
-        vector_path = self._project_index_path(project_path) / "faiss"
-        vector_path.mkdir(parents=True, exist_ok=True)
-        store.save_local(str(vector_path))
-        self._vector_by_project[project_path] = store
+        store = self._primary(project_path)
+        store.ensure_schema()
+        vectors = self.embeddings.embed_documents([d.text for d in documents]) if documents else []
+        if len(vectors) != len(documents):
+            raise ValueError("Scenario embedding count mismatch")
+        records = [VectorDocument(d.document_id, d.text,
+                    json.loads(json.dumps(d.metadata, default=str)), v)
+                   for d, v in zip(documents, vectors)]
+        store.replace(records, self._revision(documents))
 
     def _vector_scores(self, project_path, documents, query):
-        store = self._vector_by_project.get(project_path)
-        if store is None:
-            store = self._load_vector_index(project_path)
-        if store is None:
-            self._build_vector_index(project_path, documents)
-            store = self._vector_by_project.get(project_path)
-        if store is None:
+        if not documents:
             return {}
-
-        try:
-            matches = store.similarity_search_with_score(query, k=len(documents))
-        except Exception:
-            return {}
-
-        scores = {}
-        for doc, distance in matches:
-            # FAISS returns distance: smaller is better. Convert to bounded relevance.
-            relevance = 1.0 / (1.0 + max(float(distance), 0.0))
-            scores[str(doc.metadata.get("document_id"))] = relevance
-        return scores
-
-    def _load_vector_index(self, project_path):
-        vector_path = self._project_index_path(project_path) / "faiss"
-        if not (vector_path / "index.faiss").exists():
-            return None
-        try:
-            store = FAISS.load_local(
-                str(vector_path), self.embeddings,
-                allow_dangerous_deserialization=True,
-            )
-            self._vector_by_project[project_path] = store
-            return store
-        except Exception:
-            return None
+        with self._vector_lock:
+            store = self._primary(project_path)
+            store.ensure_schema()
+            revision = self._revision(documents)
+            embedding = self.embeddings.embed_query(query)
+            try:
+                matches = store.search(embedding, len(documents), revision)
+            except StaleIndexError:
+                self._build_vector_index(project_path, documents)
+                matches = store.search(embedding, len(documents), revision)
+        return {hit.id: 1.0 / (1.0 + max(float(hit.score), 0.0)) for hit in matches}
 
     def _meaningful_tokens(self, value):
         return {

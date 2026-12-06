@@ -61,7 +61,7 @@ class ProjectRegistryService:
         registered = self.register(project_path)
         selected = registered["path"]
         settings.PYTHON_PROJECT_PATH = selected
-        settings.JAVA_PROJECT_PATH = selected
+        settings.PYTHON_PROJECT_PATH = selected
         self._write_env_project_path(selected)
         return selected
 

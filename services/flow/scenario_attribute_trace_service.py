@@ -43,13 +43,13 @@ class ScenarioAttributeTraceService:
 
     def __init__(self):
 
-        if not settings.JAVA_PROJECT_PATH:
+        if not settings.PYTHON_PROJECT_PATH:
             raise RuntimeError(
-                "JAVA_PROJECT_PATH is not configured"
+                "PYTHON_PROJECT_PATH is not configured"
             )
 
         self.project_path = Path(
-            settings.JAVA_PROJECT_PATH
+            settings.PYTHON_PROJECT_PATH
         )
 
         self.endpoint_flow_service = (

@@ -359,3 +359,9 @@ def health():
         "project_initialization": initialization
     }
 from services.scenario.scenario_service import ScenarioService
+
+from routers.engineering_documents_router import router as engineering_documents_router
+app.include_router(engineering_documents_router)
+
+from routers.python_trace_router import router as python_trace_router
+app.include_router(python_trace_router)

@@ -1,3 +1,7 @@
+from config import settings
+import os
+from fastapi import HTTPException
+from services.scenario_rag.scenario_rag_evaluation_service import ScenarioRagEvaluationService
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
@@ -41,7 +45,7 @@ def evaluate_scenario_registry_rag(
     top_k: int = 8,
     db: Session = Depends(get_db),
 ):
-    project_path = os.getenv("JAVA_PROJECT_PATH", "")
+    project_path = settings.PYTHON_PROJECT_PATH or ""
     if not project_path:
         raise HTTPException(status_code=400, detail="No active project selected")
     return ScenarioRagEvaluationService().run(

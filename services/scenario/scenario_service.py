@@ -25,7 +25,7 @@ class ScenarioService:
             "page_size": page_size,
             "total": total,
             "total_pages": total_pages,
-            "project_path": settings.JAVA_PROJECT_PATH,
+            "project_path": settings.PYTHON_PROJECT_PATH,
         }
 
     def get_all_for_active_project(self, db: Session):
@@ -47,7 +47,7 @@ class ScenarioService:
             db,
             method,
             path,
-            settings.JAVA_PROJECT_PATH
+            settings.PYTHON_PROJECT_PATH
         )
 
     @staticmethod
@@ -109,7 +109,7 @@ class ScenarioService:
                 description=f"Auto-discovered operation scenario for {method} {endpoint}.",
                 status="ACTIVE",
             )
-            row = self.repository.create(db, request, settings.JAVA_PROJECT_PATH)
+            row = self.repository.create(db, request, settings.PYTHON_PROJECT_PATH)
             created.append({
                 "scenario_id": row.id,
                 "scenario_code": row.scenario_code,
@@ -128,7 +128,7 @@ class ScenarioService:
         if existing:
             raise HTTPException(status_code=409, detail="Scenario code already exists")
 
-        return self.repository.create(db, request, settings.JAVA_PROJECT_PATH)
+        return self.repository.create(db, request, settings.PYTHON_PROJECT_PATH)
 
     def update(self, db: Session, scenario_id: int, request: ScenarioUpdateRequest):
         scenario = self.get_by_id(db, scenario_id)

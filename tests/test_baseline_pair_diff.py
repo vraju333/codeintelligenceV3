@@ -83,7 +83,7 @@ class ServiceWiringTests(unittest.TestCase):
         tree = ast.parse(source.read_text())
         service = next(node for node in tree.body if isinstance(node, ast.ClassDef))
         service.body = [node for node in service.body if isinstance(node, ast.FunctionDef)
-                        and node.name in {"_compare_source_snapshots", "_classify_git_diff", "_code_or_flow_changed", "_read_relevant_java_sources", "_flow_signature"}]
+                        and node.name in {"_compare_source_snapshots", "_classify_git_diff", "_code_or_flow_changed", "_read_relevant_python_sources", "_flow_signature"}]
         namespace = {"Session": object, "ScenarioBaseline": object, "re": re,
                      "path_key": path_key, "compare_sources": compare_sources,
                      "Path": Path, "unpack": unpack, "capture_sources": capture_sources,
