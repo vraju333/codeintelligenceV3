@@ -12,6 +12,25 @@ def parse_question(question):
     suffix = re.search(r'\s+page\s+(\d+)$', q, re.I)
     if suffix:
         page = int(suffix[1]); q = q[:suffix.start()]
+    # Route explicit single-ticket history requests before semantic retrieval.
+    # Keep implementation/gap questions on the requirements path.
+    tickets = set(KEY.findall(q.upper()))
+    if len(tickets) == 1 and page >= 1:
+        from services.knowledge.implementation_gap import is_gap_question
+        if not is_gap_question(q) and not re.search(r'\b(?:requirements?|BRD|FSD|QA|test cases?)\b', q, re.I):
+            if re.search(r'\b(?:commits?|git history|commit history|code changes?|changed files|history)\b', q, re.I):
+                return ('jira', next(iter(tickets)), page)
+    match = re.fullmatch(r'(?:find historical jiras related to|find all historical jiras related to)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)', q, re.I)
+    if match and page >= 1:
+        return ('symbol_jira', match[1], page)
+    # Explicit historical-change requests are not semantic requirements queries.
+    match = re.fullmatch(
+        r'find historical changes to\s+(?:the\s+)?'
+        r'([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)'
+        r'(?:\s+attribute)?(?:\s*,?\s+excluding test-only references)?',
+        q, re.I)
+    if match and page >= 1:
+        return ('symbol', match[1], page)
     match = re.fullmatch(r'(?:find all historical git commits related to|history of|trace attribute)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)', q, re.I)
     if match and page >= 1:
         return ('symbol', match[1], page)
@@ -24,10 +43,12 @@ def parse_question(question):
 def jira_history(project, jira, page=1):
     from database import engine
     index.ensure_schema()
-    key, snapshot = location(project), refs(project)
+    key = location(project)
     with engine.begin() as db:
         db.exec_driver_sql('SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 1435))', (key,))
-        if not index.current(db,key,snapshot):
+        snapshot = refs(project)
+        published = index.published_refs(db, key)
+        if published is None:
             return {'status':'INDEX_REQUIRED','commits':[]}
         rows = db.exec_driver_sql('SELECT sha,subject,committed_epoch FROM ci_history_commits WHERE project_key=%s AND reachable ORDER BY committed_epoch DESC,sha',(key,))
         candidates = [dict(sha=s,subject=t,committed_epoch=e) for s,t,e in rows if jira in KEY.findall(t)]
@@ -35,6 +56,5 @@ def jira_history(project, jira, page=1):
         for commit in selected:
             files = db.exec_driver_sql('SELECT path,payload FROM ci_history_files WHERE project_key=%s AND sha=%s ORDER BY path',(key,commit['sha']))
             commit['files'] = [dict(path=p,changes=json.loads(zlib.decompress(b))[:100], truncated=len(json.loads(zlib.decompress(b)))>100) for p,b in files]
-    if refs(project)!=snapshot:
-        return {'status':'INDEX_REQUIRED','commits':[]}
-    return dict(status='FOUND' if candidates else 'NOT_FOUND', commits=selected,total_commits=len(candidates),page=page,has_next=page*50<len(candidates),scope='Exact ticket in commit subject; static evidence, not proof of implementation')
+    stale = published != snapshot or refs(project) != snapshot
+    return dict(status='STALE' if stale else ('FOUND' if candidates else 'NOT_FOUND'), commits=selected,total_commits=len(candidates),page=page,has_next=page*50<len(candidates),scope='Exact ticket in commit subject; static evidence, not proof of implementation')

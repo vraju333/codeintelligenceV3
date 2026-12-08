@@ -123,8 +123,20 @@ def start_history_sync(request: ProjectPathRequest):
 @router.get('/history-sync')
 def history_sync_status(project_path: str):
     project = _history_project(project_path)
+    key = history.selected_location(project)
     with _history_lock:
-        return dict(_history_jobs.get(history.selected_location(project), {'status':'NOT_STARTED'}))
+        job = dict(_history_jobs.get(key, {}))
+    if job.get('status') in ('RUNNING', 'FAILED'):
+        return job
+    from database import engine
+    history.ensure_schema()
+    with engine.begin() as db:
+        published = history.published_refs(db, key)
+    if published is None:
+        return {'status':'NOT_STARTED', 'provider':history.PROVIDER}
+    if published != refs(project):
+        return {'status':'STALE', 'provider':history.PROVIDER}
+    return {**job, 'status':'READY', 'provider':history.PROVIDER}
 
 
 @router.get('/history-search')

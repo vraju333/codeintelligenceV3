@@ -355,7 +355,7 @@ def health():
         "status": "UP",
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
-        "java_project_path": settings.JAVA_PROJECT_PATH,
+        "python_project_path": settings.PYTHON_PROJECT_PATH,
         "project_initialization": initialization
     }
 from services.scenario.scenario_service import ScenarioService
@@ -365,3 +365,6 @@ app.include_router(engineering_documents_router)
 
 from routers.python_trace_router import router as python_trace_router
 app.include_router(python_trace_router)
+
+from routers.python_hub_router import router as python_hub_router
+app.include_router(python_hub_router)

@@ -1,4 +1,4 @@
-"""PostgreSQL compact Git history; checkpointed writer per project."""
+"""PostgreSQL compact Git history; atomic publication per project."""
 import argparse
 import json
 import os
@@ -41,8 +41,11 @@ def ensure_schema():
             db.exec_driver_sql(ddl)
 
 
+def published_refs(db, key):
+    return db.exec_driver_sql('SELECT refs FROM ci_history_meta WHERE project_key=%s AND coverage_version=4', (key,)).scalar()
+
 def current(db, key, snapshot):
-    return db.exec_driver_sql('SELECT refs FROM ci_history_meta WHERE project_key=%s AND coverage_version=4', (key,)).scalar() == snapshot
+    return published_refs(db, key) == snapshot
 
 
 def matching_rows(db, token, key):
@@ -80,71 +83,64 @@ def build(project):
     batch_size = int(os.getenv('CI_HISTORY_BATCH_SIZE', '100'))
     if batch_size <= 0:
         raise ValueError('CI_HISTORY_BATCH_SIZE must be positive')
-    # Keep a separate transaction-scoped advisory lock across batch commits.
-    # The lock connection never writes index data; closing it releases the lock.
-    with HistoricalSources(project) as sources, engine.begin() as lock:
-        lock.exec_driver_sql('SELECT pg_advisory_xact_lock(hashtextextended(%s, 1435))', (key,))
+    # One transaction protects the previous published index on failure.
+    with HistoricalSources(project) as sources, engine.begin() as db:
+        db.exec_driver_sql('SELECT pg_advisory_xact_lock(hashtextextended(%s, 1435))', (key,))
         snapshot = refs(project)
-        with engine.begin() as db:
-            if current(db, key, snapshot):
-                print('History index is current; reused.', flush=True)
-                return True
-            # Invalidate published metadata before any partial writes become visible.
-            db.exec_driver_sql('DELETE FROM ci_history_meta WHERE project_key=%s', (key,))
-            known = set(db.exec_driver_sql('SELECT sha FROM ci_history_commits WHERE project_key=%s AND structure_version=4', (key,)).scalars())
-            db.exec_driver_sql('UPDATE ci_history_commits SET reachable=false WHERE project_key=%s AND reachable', (key,))
+        if current(db, key, snapshot):
+            print('History index is current; reused.', flush=True)
+            return True
+        known = set(db.exec_driver_sql('SELECT sha FROM ci_history_commits WHERE project_key=%s AND structure_version=4', (key,)).scalars())
+        db.exec_driver_sql('UPDATE ci_history_commits SET reachable=false WHERE project_key=%s AND reachable', (key,))
         records = git(project, 'log', '--all', 'HEAD', '--no-merges', '--format=%H%x09%ct%x09%s').splitlines()
         seen = set()
         print(f'Resuming with {len(known)} stored commits; examining {len(records)} Git commits.', flush=True)
         for offset in range(0, len(records), batch_size):
             started = time.monotonic()
             extraction = writing = 0.0
-            # Each commit and all its evidence are atomic within this batch.
-            with engine.begin() as db:
-                for record in records[offset:offset + batch_size]:
-                    sha, stamp, subject = record.split('\t', 2)
-                    if sha in seen:
-                        continue
-                    seen.add(sha)
-                    if sha in known:
-                        db.exec_driver_sql('UPDATE ci_history_commits SET reachable=true, committed_epoch=%s WHERE project_key=%s AND sha=%s', (int(stamp), key, sha))
-                        continue
-                    t = time.monotonic()
-                    groups = {}
-                    try:
-                        for path, hunk, line in annotate(project, sha, git(project, '-c', 'core.quotePath=false', 'show', '--format=', '--no-ext-diff', '--no-renames', '--unified=0', sha, '--', *EXT), git, sources.load):
-                            groups.setdefault(path, []).append((hunk, line))
-                    except Exception as exc:
-                        print(f'Index incomplete: failed commit {sha}: {exc}', flush=True)
-                        raise
-                    extraction += time.monotonic() - t
-                    t = time.monotonic()
-                    postings = []
-                    db.exec_driver_sql('DELETE FROM ci_history_postings_v3 WHERE file_id IN (SELECT id FROM ci_history_files WHERE project_key=%s AND sha=%s)', (key,sha))
-                    db.exec_driver_sql('DELETE FROM ci_history_postings WHERE project_key=%s AND file_id IN (SELECT id FROM ci_history_files WHERE project_key=%s AND sha=%s)', (key,key,sha))
-                    db.exec_driver_sql('DELETE FROM ci_history_files WHERE project_key=%s AND sha=%s', (key,sha))
-                    db.exec_driver_sql('INSERT INTO ci_history_commits(project_key,sha,subject,reachable,committed_epoch,structure_version) VALUES (%s,%s,%s,true,%s,4) ON CONFLICT(project_key,sha) DO UPDATE SET reachable=true,committed_epoch=excluded.committed_epoch,structure_version=4', (key, sha, subject, int(stamp)))
-                    for path, lines in groups.items():
-                        tokens = {Path(path).stem}
-                        for hunk, line in lines:
-                            tokens.update(TOKEN.findall(line[1:]))
-                            tokens.update(re.findall(r"\[(?:CI_AST_(?:BODY|DECL)|CI_FIELD_VALIDATOR):([^\]]+)\]", hunk))
-                        payload = zlib.compress(json.dumps(lines, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
-                        fid = db.exec_driver_sql('INSERT INTO ci_history_files(project_key,sha,path,payload) VALUES (%s,%s,%s,%s) RETURNING id', (key, sha, path, payload)).scalar_one()
-                        if tokens:
-                            postings.extend((token, fid) for token in sorted(tokens))
-                    if postings:
-                        with db.connection.driver_connection.cursor() as cursor:
-                            with cursor.copy('COPY ci_history_postings_v3(token,file_id) FROM STDIN') as copy:
-                                for row in postings:
-                                    copy.write_row(row)
-                    writing += time.monotonic() - t
-            print(f'Checkpoint: examined {min(offset + batch_size, len(records))}/{len(records)} commits; elapsed={time.monotonic()-started:.2f}s extraction={extraction:.2f}s writes={writing:.2f}s cache_hits={sources.hits}', flush=True)
+            for record in records[offset:offset + batch_size]:
+                sha, stamp, subject = record.split('\t', 2)
+                if sha in seen:
+                    continue
+                seen.add(sha)
+                if sha in known:
+                    db.exec_driver_sql('UPDATE ci_history_commits SET reachable=true, committed_epoch=%s WHERE project_key=%s AND sha=%s', (int(stamp), key, sha))
+                    continue
+                t = time.monotonic()
+                groups = {}
+                try:
+                    for path, hunk, line in annotate(project, sha, git(project, '-c', 'core.quotePath=false', 'show', '--format=', '--no-ext-diff', '--no-renames', '--unified=0', sha, '--', *EXT), git, sources.load):
+                        groups.setdefault(path, []).append((hunk, line))
+                except Exception as exc:
+                    print(f'Index incomplete: failed commit {sha}: {exc}', flush=True)
+                    raise
+                extraction += time.monotonic() - t
+                t = time.monotonic()
+                postings = []
+                db.exec_driver_sql('DELETE FROM ci_history_postings_v3 WHERE file_id IN (SELECT id FROM ci_history_files WHERE project_key=%s AND sha=%s)', (key,sha))
+                db.exec_driver_sql('DELETE FROM ci_history_postings WHERE project_key=%s AND file_id IN (SELECT id FROM ci_history_files WHERE project_key=%s AND sha=%s)', (key,key,sha))
+                db.exec_driver_sql('DELETE FROM ci_history_files WHERE project_key=%s AND sha=%s', (key,sha))
+                db.exec_driver_sql('INSERT INTO ci_history_commits(project_key,sha,subject,reachable,committed_epoch,structure_version) VALUES (%s,%s,%s,true,%s,4) ON CONFLICT(project_key,sha) DO UPDATE SET reachable=true,committed_epoch=excluded.committed_epoch,structure_version=4', (key, sha, subject, int(stamp)))
+                for path, lines in groups.items():
+                    tokens = {Path(path).stem}
+                    for hunk, line in lines:
+                        tokens.update(TOKEN.findall(line[1:]))
+                        tokens.update(re.findall(r"\[(?:CI_AST_(?:BODY|DECL)|CI_FIELD_VALIDATOR):([^\]]+)\]", hunk))
+                    payload = zlib.compress(json.dumps(lines, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+                    fid = db.exec_driver_sql('INSERT INTO ci_history_files(project_key,sha,path,payload) VALUES (%s,%s,%s,%s) RETURNING id', (key, sha, path, payload)).scalar_one()
+                    if tokens:
+                        postings.extend((token, fid) for token in sorted(tokens))
+                if postings:
+                    with db.connection.driver_connection.cursor() as cursor:
+                        with cursor.copy('COPY ci_history_postings_v3(token,file_id) FROM STDIN') as copy:
+                            for row in postings:
+                                copy.write_row(row)
+                writing += time.monotonic() - t
+            print(f'Progress (uncommitted): examined {min(offset + batch_size, len(records))}/{len(records)} commits; elapsed={time.monotonic()-started:.2f}s extraction={extraction:.2f}s writes={writing:.2f}s cache_hits={sources.hits}', flush=True)
         if refs(project) != snapshot:
             raise RuntimeError('Git refs changed during indexing; rerun.')
-        with engine.begin() as db:
-            db.exec_driver_sql('INSERT INTO ci_history_meta(project_key,refs,coverage_version) VALUES (%s,%s,4) ON CONFLICT(project_key) DO UPDATE SET refs=excluded.refs,coverage_version=4', (key, snapshot))
-        print('History index complete.', flush=True)
+        db.exec_driver_sql('INSERT INTO ci_history_meta(project_key,refs,coverage_version) VALUES (%s,%s,4) ON CONFLICT(project_key) DO UPDATE SET refs=excluded.refs,coverage_version=4', (key, snapshot))
+    print('History index complete.', flush=True)
     return False
 
 

@@ -1,5 +1,7 @@
 """Project-scoped historical evidence; no LLM or runtime claims."""
 import re
+import json
+import zlib
 from pathlib import PurePosixPath
 from services.agent import compact_history_index as index
 from services.agent.history_index import location, refs, KEY
@@ -55,6 +57,16 @@ def mark_incidental(matches):
                 m['change_note'] = 'TRAILING_COMMA_ONLY_CANDIDATE'
 
 
+def file_history_rows(db, key, module):
+    rows=db.execution_options(stream_results=True).exec_driver_sql(
+        'SELECT c.sha,c.subject,c.committed_epoch,f.path,f.payload FROM ci_history_files f JOIN ci_history_commits c ON c.project_key=f.project_key AND c.sha=f.sha WHERE f.project_key=%s AND f.path=%s AND c.reachable ORDER BY c.committed_epoch DESC,c.sha,f.id',(key,module))
+    try:
+        for sha,subject,stamp,path,payload in rows:
+            for hunk,line in json.loads(zlib.decompress(payload)):
+                yield sha,subject,stamp,path,hunk,line
+    finally:
+        rows.close()
+
 def search(project, symbol, page=1, jira_only=False, logical=True):
     from database import engine
     index.ensure_schema()
@@ -81,10 +93,21 @@ def search(project, symbol, page=1, jira_only=False, logical=True):
                     seen.add(unique)
                     entry = groups.setdefault(sha, {'sha':sha,'subject':subject,'committed_epoch':stamp,'jira_keys':KEY.findall(subject),'matches':[]})
                     entry['matches'].append({'path':path,'hunk':hunk,'line':line,'kind':kind,'matched_symbol':query,'name_variant_candidate':query != symbol})
+        if logical and '.' not in symbol:
+            from services.agent.config_dependencies import imported_constants
+            for module,constant,source_path,owner in imported_constants(project,groups):
+                for sha,subject,stamp,path,hunk,line in file_history_rows(db,key,module):
+                    if path != module or (jira_only and not KEY.search(subject)):
+                        continue
+                    if not line[1:].strip():
+                        continue
+                    entry=groups.setdefault(sha,{'sha':sha,'subject':subject,'committed_epoch':stamp,'jira_keys':KEY.findall(subject),'matches':[]})
+                    if any((m['path'],m['hunk'],m['line'])==(path,hunk,line) for m in entry['matches']): continue
+                    entry['matches'].append(dict(path=path,hunk=hunk,line=line,kind='CONFIG_DEPENDENCY_CANDIDATE',matched_symbol=constant,name_variant_candidate=False,change_note='COMMENT_LINE_ONLY' if line[1:].lstrip().startswith('#') else 'FUNCTIONAL_CHANGE_CANDIDATE',dependency_owner=owner,dependency_source=source_path,dependency_basis='HEAD imported constant; file-level historical candidate, not proven constant change'))
     if refs(project) != snapshot:
         return {'status':'INDEX_REQUIRED','commits':[]}
     production = [c for c in groups.values() if any(m['kind']!='TEST_REFERENCE' for m in c['matches'])]
-    ranks = {'AST_METHOD_BODY_CHANGE':0,'ASSIGNMENT_CANDIDATE':1,'DECLARATION_CANDIDATE':2,'SYMBOL_REFERENCE':3,'TEST_REFERENCE':4,'VALIDATOR_ASSOCIATION':2}
+    ranks = {'AST_METHOD_BODY_CHANGE':0,'ASSIGNMENT_CANDIDATE':1,'DECLARATION_CANDIDATE':2,'SYMBOL_REFERENCE':3,'TEST_REFERENCE':4,'VALIDATOR_ASSOCIATION':2,'CONFIG_DEPENDENCY_CANDIDATE':3}
     production.sort(key=lambda c:(min(ranks[m['kind']] for m in c['matches']), -(c['committed_epoch'] or 0), c['sha']))
     for c in production:
         mark_incidental(c['matches'])

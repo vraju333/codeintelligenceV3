@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Protocol, Sequence
 import json
 import math
+import ntpath
+import re
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,13 @@ def validate_scope(collection, project):
         raise ValueError('Explicit collection and project scope required')
 
 
+def canonical_project(project):
+    # Windows paths are case insensitive; POSIX paths are not.
+    if re.match(r'^[A-Za-z]:[\\/]', project) or project.startswith('\\\\'):
+        return ntpath.normcase(ntpath.normpath(project)).replace('\\', '/')
+    return project
+
+
 class PgVectorStore:
     """Separate table from enterprise RAG; atomic scoped replacement."""
     def __init__(self, engine, collection: str, project: str, dimension: int = 384):
@@ -49,7 +58,8 @@ class PgVectorStore:
         if dimension != 384:
             raise ValueError('This schema supports 384-dimensional embeddings only')
         self.engine, self.dimension = engine, dimension
-        self.scope = dict(collection=collection, project=project)
+        self.legacy_project = project
+        self.scope = dict(collection=collection, project=canonical_project(project))
 
     def ensure_schema(self):
         with self.engine.begin() as conn:
@@ -62,6 +72,20 @@ class PgVectorStore:
                 content TEXT NOT NULL, metadata JSONB NOT NULL, embedding vector(384) NOT NULL,
                 PRIMARY KEY(collection, project, document_id),
                 FOREIGN KEY(collection, project) REFERENCES ci_vector_collections(collection, project))''')
+
+            if self.legacy_project != self.scope['project']:
+                from sqlalchemy import text
+                params = dict(self.scope, legacy=self.legacy_project)
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                             {'key': self.scope['collection'] + ':' + self.scope['project']})
+                old = conn.execute(text('SELECT revision FROM ci_vector_collections WHERE collection=:collection AND project=:legacy FOR UPDATE'), params).scalar_one_or_none()
+                if old is not None:
+                    existing = conn.execute(text('SELECT revision FROM ci_vector_collections WHERE collection=:collection AND project=:project FOR UPDATE'), params).scalar_one_or_none()
+                    if existing is not None:
+                        raise RuntimeError('Conflicting legacy and canonical vector collections; manual reconciliation required')
+                    conn.execute(text('INSERT INTO ci_vector_collections VALUES (:collection,:project,:revision)'), dict(params, revision=old))
+                    conn.execute(text('UPDATE ci_vector_documents SET project=:project WHERE collection=:collection AND project=:legacy'), params)
+                    conn.execute(text('DELETE FROM ci_vector_collections WHERE collection=:collection AND project=:legacy'), params)
 
     def replace(self, documents, revision):
         from sqlalchemy import text

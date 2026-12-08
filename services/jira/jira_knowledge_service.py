@@ -26,7 +26,6 @@ class JiraKnowledgeService:
     """
 
     def __init__(self):
-        self.index_root = Path("jira_rag_indexes")
         self.embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2"
         )
@@ -47,6 +46,7 @@ class JiraKnowledgeService:
         jira_id: str,
         requirement: str,
         title: str | None = None,
+        project_path: str | None = None,
     ) -> dict:
         jira_id = (jira_id or "").strip().upper()
         requirement = (requirement or "").strip()
@@ -57,7 +57,7 @@ class JiraKnowledgeService:
         if len(requirement) < 3:
             raise ValueError("Requirement is required")
 
-        project_path = self._active_project_path()
+        project_path = project_path or self._active_project_path()
 
         # Project + JIRA ID is the logical identity. Never update a JIRA row
         # that belongs to another project just because its key matches.
@@ -124,10 +124,10 @@ class JiraKnowledgeService:
         self._publish(store,payload,revision)
         return dict(documents=len(payload),status="INDEXED" if payload else "EMPTY",project_path=project_path,index_path="pgvector:jira_knowledge")
 
-    def search(self, db, query, top_k=5):
+    def search(self, db, query, top_k=5, project_path=None):
         if not query.strip() or top_k < 1:
             return []
-        store,payload,revision = self._snapshot(db,self._active_project_path())
+        store,payload,revision = self._snapshot(db,project_path or self._active_project_path())
         if not payload:
             return []
         embedding = self.embeddings.embed_query(query)
@@ -139,7 +139,8 @@ class JiraKnowledgeService:
         results = fuse(query,payload,hits,top_k)
         distances = {h.id:h.score for h in hits}
         for result in results:
-            result["similarity_score"] = distances.get(str(result["id"]))
+            result["distance"] = distances.get(str(result["id"]))
+            result["score_type"] = "squared_l2_distance"
         return results
 
     @staticmethod

@@ -38,26 +38,74 @@ def save_mapping(item: Mapping):
 def mappings(project_path: str, attribute: str):
     project=scope(project_path); mapping_schema()
     with engine.begin() as c:
-        rows=c.execute(text("SELECT document,version,row_number,attribute,rule FROM ci_python_mappings WHERE project=:project AND lower(replace(attribute,'_',''))=lower(replace(:attribute,'_','')) ORDER BY document,version,row_number"),dict(project=project,attribute=attribute)).mappings().all()
+        rows=c.execute(text("SELECT document,version,row_number,attribute,rule FROM ci_python_mappings WHERE project=:project AND regexp_replace(lower(attribute),'[^a-z0-9]','','g')=regexp_replace(lower(:attribute),'[^a-z0-9]','','g') ORDER BY document,version,row_number"),dict(project=project,attribute=attribute)).mappings().all()
     return [dict(r) for r in rows]
 
 @router.get('/ask')
 def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000), db: Session=Depends(get_db)):
     project=scope(project_path); kind,target,page=parse_question(question)
     result=dict(project=project,question=question,intent=kind,implementation_verified=False,execution_verified=False)
+    from services.agent.python_ask_dsl import compile_query
+    from services.knowledge.implementation_gap import is_gap_question
+    plan=compile_query(question,(kind,target,page),is_gap_question(question))
+    result['retrieval_dsl']=plan.to_dict()
+    result['intent']=plan.intent
+    if plan.intent in ('attribute_mapping','qa_test_cases'):
+        documents.ensure_schema()
+        result['business_evidence']=documents.scoped_rows(project,plan.sources[0],plan.target)
+        if plan.intent=='attribute_mapping': result['mappings']=mappings(project,plan.target)
+        return result
     if kind=='jira':
         rows=db.query(JiraKnowledge).filter_by(project_path=project,jira_id=target).all()
         result['requirements']=[dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
         result['history']=jira_history(_history_project(project),target,page)
+    elif kind=='symbol_jira':
+        history = historical_search(project,target,page,True)
+        result['history'] = history
+        keys = sorted({key for commit in history.get('commits', []) for key in commit.get('jira_keys', [])})
+        rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path == project, JiraKnowledge.jira_id.in_(keys)).all() if keys else []
+        result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+        result['missing_jira_keys'] = sorted(set(keys) - {r.jira_id for r in rows})
+        result['requirement_scope'] = 'JIRA keys from historical commits on this page'
     elif kind=='symbol':
         result['history']=historical_search(project,target,page,False)
-        result['mappings']=mappings(project,target)
     else:
-        # Explicit scope, rather than mutable active-project JIRA service.
-        from services.jira.hybrid_rank import fuse
-        rows=db.query(JiraKnowledge).filter_by(project_path=project).all()
-        payload=[(str(r.id),f'{r.jira_id} {r.title or ""} {r.requirement}',dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement)) for r in rows]
-        result['requirements']=fuse(target,payload,[],10) if payload else []
+        from services.jira.jira_knowledge_service import jira_knowledge_service
+        from services.jira.relevance import select_candidates
+        candidates=jira_knowledge_service.search(db,target,10,project_path=project)
+        result['requirements']=select_candidates(candidates, query=target)
+        result['retrieval_candidate_count']=len(candidates)
+        result['retrieval_policy']='provisional compound-term and squared L2 gate; candidates are not verified requirements' 
+    if result.get("history", {}).get("commits"):
+        from services.agent.git_commit_links import attach_commit_links
+        attach_commit_links(project, result["history"])
+    if 'DOCUMENTS' not in plan.sources:
+        return result
     documents.ensure_schema()
     result['document_candidates']=documents.search(project,target,10)
+    if kind == 'requirements':
+        from services.knowledge.cross_source_relevance import linked_candidates, reconcile
+        from services.knowledge.cross_source_relevance import ticket_keys
+        keys={k for d in result['document_candidates'] for k in ticket_keys(d)}
+        known={r['jira_id'] for r in candidates}
+        if keys-known:
+            rows=db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(keys-known)).all()
+            candidates += [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement,evidence_type='REQUIREMENT_CANDIDATE',implementation_verified=False) for r in rows]
+        selected_keys={r['jira_id'] for r in result['requirements']}
+        result['requirements'] = linked_candidates(target, candidates, result['requirements'], result['document_candidates'])
+        linked_keys={r['jira_id'] for r in result['requirements']}
+        existing={(d['document'],d['version'],d['chunk']) for d in result['document_candidates']}
+        result['document_candidates'].extend(d for d in documents.referenced_sections(project,linked_keys) if (d['document'],d['version'],d['chunk']) not in existing)
+        result['requirements'], result['jira_reference_warnings'], result['qa_requirements'], result['reference_conflicts'] = reconcile(target,result['requirements'],result['document_candidates'],selected_keys)
+    from services.knowledge.business_evidence import select_evidence
+    result['business_evidence'] = select_evidence(target, result['document_candidates'], result.get('requirements', []) + result.get('qa_requirements', []))
+    from services.knowledge.implementation_gap import is_gap_question, analyze, TICKET
+    if kind == 'requirements' and is_gap_question(question):
+        result['intent'] = 'requirement_gap_analysis'
+        requested = set(TICKET.findall(question.upper()))
+        requirements = result.get('requirements', [])
+        if requested:
+            rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path == project, JiraKnowledge.jira_id.in_(requested)).all()
+            requirements = [dict(jira_id=r.jira_id, title=r.title, requirement=r.requirement) for r in rows]
+        result['implementation_gap'] = analyze(project, requirements)
     return result
