@@ -36,3 +36,19 @@ def attach_commit_links(project, history):
         remote = ""
     for commit in history.get("commits", []):
         commit["commit_url"] = commit_url(remote, commit.get("sha"))
+
+    # Read only the displayed commits from local Git; no index rebuild.
+    commits = history.get("commits", [])
+    shas = [c["sha"] for c in commits if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", c.get("sha", ""))]
+    authors = {}
+    if shas:
+        try:
+            raw = subprocess.run(["git", "-C", str(project), "show", "-s", "--format=%H%x00%an", *shas, "--"], capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True).stdout
+            for row in raw.splitlines():
+                sha, sep, author = row.partition("\x00")
+                if sep and sha in shas:
+                    authors[sha] = author
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for commit in commits:
+        commit["author_name"] = authors.get(commit.get("sha"))

@@ -36,7 +36,11 @@ def ensure_schema():
             "ALTER TABLE ci_history_commits ADD COLUMN IF NOT EXISTS structure_version INTEGER NOT NULL DEFAULT 0",
             "CREATE UNIQUE INDEX IF NOT EXISTS ci_history_files_global_id_idx ON ci_history_files(id)",
             "CREATE TABLE IF NOT EXISTS ci_history_postings_v3 (token TEXT COLLATE \"C\" NOT NULL, file_id BIGINT NOT NULL, PRIMARY KEY(token,file_id), FOREIGN KEY(file_id) REFERENCES ci_history_files(id))",
-            "CREATE INDEX IF NOT EXISTS ci_history_postings_v3_file_idx ON ci_history_postings_v3(file_id)"
+            "CREATE INDEX IF NOT EXISTS ci_history_postings_v3_file_idx ON ci_history_postings_v3(file_id)",
+            "CREATE TABLE IF NOT EXISTS ci_history_owner_files (file_id BIGINT PRIMARY KEY REFERENCES ci_history_files(id) ON DELETE CASCADE)",
+            "CREATE TABLE IF NOT EXISTS ci_history_owner_postings (owner TEXT COLLATE \"C\" NOT NULL, file_id BIGINT NOT NULL REFERENCES ci_history_owner_files(file_id) ON DELETE CASCADE, PRIMARY KEY(owner,file_id))",
+            "CREATE INDEX IF NOT EXISTS ci_history_owner_postings_file_idx ON ci_history_owner_postings(file_id)",
+            "CREATE TABLE IF NOT EXISTS ci_history_owner_meta (project_key TEXT PRIMARY KEY, refs TEXT NOT NULL)"
         ):
             db.exec_driver_sql(ddl)
 
@@ -76,7 +80,7 @@ def git_matching_rows(db, token, key):
         rows.close()
 
 
-def build(project):
+def _legacy_build(project):
     from database import engine
     ensure_schema()
     key = location(project)
@@ -142,6 +146,124 @@ def build(project):
         db.exec_driver_sql('INSERT INTO ci_history_meta(project_key,refs,coverage_version) VALUES (%s,%s,4) ON CONFLICT(project_key) DO UPDATE SET refs=excluded.refs,coverage_version=4', (key, snapshot))
     print('History index complete.', flush=True)
     return False
+
+
+def _write_new_commit(db, key, sha, stamp, subject, groups):
+    """New commits are invisible until the final publication transaction."""
+    db.exec_driver_sql('INSERT INTO ci_history_commits(project_key,sha,subject,reachable,committed_epoch,structure_version) VALUES (%s,%s,%s,false,%s,4)', (key, sha, subject, int(stamp)))
+    files = postings = 0
+    pending = []
+    def flush():
+        nonlocal files, postings
+        if not pending:
+            return
+        args = tuple(v for path, payload, tokens in pending for v in (key, sha, path, payload))
+        sql = 'INSERT INTO ci_history_files(project_key,sha,path,payload) VALUES ' + ','.join(['(%s,%s,%s,%s)'] * len(pending)) + ' RETURNING id,path'
+        ids = {path: fid for fid, path in db.exec_driver_sql(sql, args)}
+        with db.connection.driver_connection.cursor() as cursor:
+            chunk = []
+            def copy_chunk():
+                with cursor.copy('COPY ci_history_postings_v3(token,file_id) FROM STDIN') as copy:
+                    for row in chunk:
+                        copy.write_row(row)
+                chunk.clear()
+            for path, _, tokens in pending:
+                for token in tokens:
+                    chunk.append((token, ids[path]))
+                    postings += 1
+                    if len(chunk) >= 10000:
+                        copy_chunk()
+            if chunk:
+                copy_chunk()
+        files += len(pending)
+        pending.clear()
+    for path, lines in groups.items():
+        tokens = {Path(path).stem}
+        for hunk, line in lines:
+            tokens.update(TOKEN.findall(line[1:]))
+            tokens.update(re.findall(r"\[(?:CI_AST_(?:BODY|DECL)|CI_FIELD_VALIDATOR):([^\]]+)\]", hunk))
+        payload = zlib.compress(json.dumps(lines, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        pending.append((path, payload, tokens))
+        if len(pending) >= 100:
+            flush()
+    flush()
+    return files, postings
+
+
+def build(project, progress=None):
+    from database import engine
+    ensure_schema()
+    key = location(project)
+    batch_size = int(os.getenv('CI_HISTORY_BATCH_SIZE', '100'))
+    if batch_size <= 0:
+        raise ValueError('CI_HISTORY_BATCH_SIZE must be positive')
+    legacy = False
+    with engine.connect() as db:
+        # Session lock survives batch commits; never return a locked pooled connection.
+        try:
+            db.exec_driver_sql('SELECT pg_advisory_lock(hashtextextended(%s, 1435))', (key,))
+            db.commit()
+            snapshot = refs(project)
+            if current(db, key, snapshot):
+                return True
+            legacy = bool(db.exec_driver_sql('SELECT EXISTS(SELECT 1 FROM ci_history_commits WHERE project_key=%s AND structure_version<>4)', (key,)).scalar())
+            if not legacy:
+                known = set(db.exec_driver_sql('SELECT sha FROM ci_history_commits WHERE project_key=%s AND structure_version=4', (key,)).scalars())
+                db.commit()
+                records = git(project, 'log', '--all', 'HEAD', '--no-merges', '--format=%H%x09%ct%x09%s').splitlines()
+                seen = set()
+                print(f'Resuming with {len(known)} stored commits; examining {len(records)} Git commits.', flush=True)
+                with HistoricalSources(project) as sources:
+                    for offset in range(0, len(records), batch_size):
+                        started = time.monotonic()
+                        extraction = writing = 0.0
+                        files = postings = new = 0
+                        for record in records[offset:offset + batch_size]:
+                            sha, stamp, subject = record.split('\t', 2)
+                            if sha in seen:
+                                continue
+                            seen.add(sha)
+                            if sha in known:
+                                continue
+                            t = time.monotonic()
+                            groups = {}
+                            for path, hunk, line in annotate(project, sha, git(project, '-c', 'core.quotePath=false', 'show', '--format=', '--no-ext-diff', '--no-renames', '--unified=0', sha, '--', *EXT), git, sources.load):
+                                groups.setdefault(path, []).append((hunk, line))
+                            extraction += time.monotonic() - t
+                            t = time.monotonic()
+                            f, p = _write_new_commit(db, key, sha, stamp, subject, groups)
+                            files += f
+                            postings += p
+                            new += 1
+                            writing += time.monotonic() - t
+                        t = time.monotonic()
+                        db.commit()
+                        commit_time = time.monotonic() - t
+                        examined = min(offset + batch_size, len(records))
+                        info = dict(examined=examined, total=len(records), new_commits=new, files=files, postings=postings, elapsed_seconds=round(time.monotonic()-started, 2), extraction_seconds=round(extraction, 2), write_seconds=round(writing, 2), commit_seconds=round(commit_time, 2), cache_hits=sources.hits)
+                        print(f'Progress (durable, unpublished): {info}', flush=True)
+                        if progress:
+                            progress(info)
+                if refs(project) != snapshot:
+                    raise RuntimeError('Git refs changed during indexing; rerun.')
+                # One atomic visibility change; old readers continue to see old history.
+                db.exec_driver_sql('UPDATE ci_history_commits SET reachable=(sha=ANY(%s)) WHERE project_key=%s AND reachable IS DISTINCT FROM (sha=ANY(%s))', (list(seen), key, list(seen)))
+                db.exec_driver_sql('INSERT INTO ci_history_meta(project_key,refs,coverage_version) VALUES (%s,%s,4) ON CONFLICT(project_key) DO UPDATE SET refs=excluded.refs,coverage_version=4', (key, snapshot))
+                db.commit()
+                print('History index complete.', flush=True)
+                return False
+        finally:
+            try:
+                db.rollback()
+                db.exec_driver_sql('SELECT pg_advisory_unlock(hashtextextended(%s, 1435))', (key,))
+                db.commit()
+            except BaseException:
+                db.invalidate()
+                raise
+    # Older structure versions need replacement of published rows. Retain the
+    # original atomic migration path rather than exposing mixed versions.
+    if legacy:
+        return _legacy_build(project)
 
 
 if __name__ == '__main__':

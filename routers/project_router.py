@@ -98,7 +98,10 @@ def _history_project(raw):
 
 def _history_worker(project, key):
     try:
-        reused = history.build(project)
+        def report(info):
+            with _history_lock:
+                _history_jobs[key] = {'status':'RUNNING','provider':history.PROVIDER, **info}
+        reused = history.build(project, progress=report)
         result = {'status':'READY','provider':history.PROVIDER,'reused':reused}
     except Exception as exc:
         import logging
@@ -141,10 +144,13 @@ def history_sync_status(project_path: str):
 
 @router.get('/history-search')
 def historical_search(project_path: str, symbol: str, page: int = 1, jira_only: bool = False, logical: bool = True):
+    return _historical_search(project_path, symbol, page, jira_only, logical)
+
+def _historical_search(project_path, symbol, page=1, jira_only=False, logical=True, change=None):
     project = _history_project(project_path)
     if page < 1 or len(symbol)>200 or not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',symbol):
         raise HTTPException(400,'Invalid symbol or page')
     with _history_lock:
         if _history_jobs.get(history.selected_location(project),{}).get('status')=='RUNNING':
             raise HTTPException(409,'History indexing is running')
-    return search_history(project,symbol,page,jira_only,logical)
+    return search_history(project,symbol,page,jira_only,logical,change=change)

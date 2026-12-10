@@ -52,9 +52,9 @@ def jira_history(project, jira, page=1):
             return {'status':'INDEX_REQUIRED','commits':[]}
         rows = db.exec_driver_sql('SELECT sha,subject,committed_epoch FROM ci_history_commits WHERE project_key=%s AND reachable ORDER BY committed_epoch DESC,sha',(key,))
         candidates = [dict(sha=s,subject=t,committed_epoch=e) for s,t,e in rows if jira in KEY.findall(t)]
-        selected = candidates[(page-1)*50:page*50]
+        selected = candidates[(page-1)*10:page*10]
         for commit in selected:
             files = db.exec_driver_sql('SELECT path,payload FROM ci_history_files WHERE project_key=%s AND sha=%s ORDER BY path',(key,commit['sha']))
             commit['files'] = [dict(path=p,changes=json.loads(zlib.decompress(b))[:100], truncated=len(json.loads(zlib.decompress(b)))>100) for p,b in files]
     stale = published != snapshot or refs(project) != snapshot
-    return dict(status='STALE' if stale else ('FOUND' if candidates else 'NOT_FOUND'), commits=selected,total_commits=len(candidates),page=page,has_next=page*50<len(candidates),scope='Exact ticket in commit subject; static evidence, not proof of implementation')
+    return dict(status='STALE' if stale else ('FOUND' if candidates else 'NOT_FOUND'), commits=selected,total_commits=len(candidates),page=page,page_size=10,has_next=page*10<len(candidates),scope='Exact ticket in commit subject; static evidence, not proof of implementation')

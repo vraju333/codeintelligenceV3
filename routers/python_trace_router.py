@@ -1,3 +1,4 @@
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -5,7 +6,7 @@ from sqlalchemy import text
 from database import engine, get_db
 from db_models import JiraKnowledge
 from routers.engineering_documents_router import scope, service as documents
-from routers.project_router import historical_search, _history_project
+from routers.project_router import historical_search, _history_project, _historical_search
 from services.agent.traceability import parse_question, jira_history
 
 router=APIRouter(prefix='/api/python-intelligence',tags=['Python Intelligence'])
@@ -50,12 +51,52 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
     plan=compile_query(question,(kind,target,page),is_gap_question(question))
     result['retrieval_dsl']=plan.to_dict()
     result['intent']=plan.intent
+    if plan.intent == 'file_history':
+        from services.agent.file_history import file_history
+        from services.agent.git_commit_links import attach_commit_links
+        result['history'] = file_history(_history_project(project), plan.target, plan.page)
+        attach_commit_links(project, result['history'])
+        return result
     if plan.intent in ('attribute_mapping','qa_test_cases'):
         documents.ensure_schema()
         result['business_evidence']=documents.scoped_rows(project,plan.sources[0],plan.target)
         if plan.intent=='attribute_mapping': result['mappings']=mappings(project,plan.target)
         return result
-    if kind=='jira':
+    if plan.intent in ('literal_history','removal_reason','current_domain','symbol_references','symbol_impact','commit_comparison'):
+        from services.agent.code_evidence_queries import literal_history, source_references, compare_commits
+        from services.agent.git_commit_links import attach_commit_links
+        from services.knowledge.implementation_gap import analyze
+        repo = _history_project(project)
+        if plan.intent in ('symbol_references','symbol_impact'):
+            result['source_evidence'] = source_references(repo,plan.target)
+            if plan.intent == 'symbol_impact':
+                evidence = result['source_evidence']
+                history = historical_search(project,plan.target,1,False)
+                keys = {k for c in history.get('commits',[]) for k in re.findall(r'\b[A-Z][A-Z0-9_]*-\d+\b',c.get('subject',''))}
+                rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(keys)).all() if keys else []
+                result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+                result['functional_impact'] = dict(status=evidence['status'], scope='Direct static reference candidates; ticket links are historical associations, not verified downstream impact', affected_methods=evidence['references'], related_ticket_keys=sorted(keys), history_status=history.get('status'))
+        elif plan.intent == 'current_domain':
+            rows = db.query(JiraKnowledge).filter_by(project_path=project).all()
+            requirements = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows if plan.target.lower() in (r.requirement or '').lower()]
+            result['requirements'] = requirements
+            result['implementation_gap'] = analyze(repo,requirements)
+        elif plan.intent == 'commit_comparison':
+            history = jira_history(repo,plan.target,1)
+            result['history'] = compare_commits(history)
+        else:
+            result['history'] = literal_history(repo,plan.target)
+            if plan.intent == 'removal_reason':
+                result['reason_status'] = 'NOT_ESTABLISHED'
+                keys = {k for c in result['history'].get('commits',[]) for k in re.findall(r'\b[A-Z][A-Z0-9_]*-\d+\b',c['subject'])}
+                rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(keys)).all() if keys else []
+                result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+        if 'history' in result:
+            attach_commit_links(project,result['history'])
+        return result
+    if plan.intent=='historical_change':
+        result['history'] = _historical_search(project, plan.target, plan.page, logical=False, change=(plan.old_value, plan.new_value))
+    elif kind=='jira':
         rows=db.query(JiraKnowledge).filter_by(project_path=project,jira_id=target).all()
         result['requirements']=[dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
         result['history']=jira_history(_history_project(project),target,page)
@@ -72,6 +113,12 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
     else:
         from services.jira.jira_knowledge_service import jira_knowledge_service
         from services.jira.relevance import select_candidates
+        target=plan.target
+        ticket = target.upper()
+        if plan.sources == ('JIRA',) and re.fullmatch(r'[A-Z][A-Z0-9_]*-\d+', ticket):
+            rows=db.query(JiraKnowledge).filter_by(project_path=project,jira_id=ticket).all()
+            result['requirements']=[dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+            return result
         candidates=jira_knowledge_service.search(db,target,10,project_path=project)
         result['requirements']=select_candidates(candidates, query=target)
         result['retrieval_candidate_count']=len(candidates)

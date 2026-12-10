@@ -12,6 +12,23 @@ class FakeEngine:
         self.rollbacks = 0
 
     @contextmanager
+    def connect(self):
+        engine = self
+        class Connection:
+            def exec_driver_sql(self, sql, args=()):
+                if 'SELECT EXISTS' in sql:
+                    return SimpleNamespace(scalar=lambda: False)
+                if 'SELECT refs FROM' in sql:
+                    return SimpleNamespace(scalar=lambda: engine.committed['refs'])
+                if 'SELECT sha FROM' in sql:
+                    return SimpleNamespace(scalars=lambda: ['oldsha'])
+            def commit(self):
+                pass
+            def rollback(self):
+                engine.rollbacks += 1
+        yield Connection()
+
+    @contextmanager
     def begin(self):
         pending = self.committed.copy()
         def execute(sql, args=()):

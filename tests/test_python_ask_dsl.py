@@ -20,3 +20,14 @@ def test_mapping_paraphrases():
             for target in ('primary email','postal_code','accountType'):
                 plan=compile_query(f'{noun} {connector} {target} please',('requirements','',1))
                 assert (plan.intent,plan.target,plan.sources)==('attribute_mapping',target,('MAPPING',))
+
+
+def test_jira_only_scope():
+    for question in ('jira details of email domain restriction', 'Show JIRAs related to email domain restriction', 'get jira tickets for email domain restriction please', 'JIRA issues about email domain restriction'):
+        plan=compile_query(question,('requirements',question,1))
+        assert (plan.intent,plan.target,plan.sources)==('requirements','email domain restriction',('JIRA',))
+    assert compile_query('jira details of ORG-8',('requirements','',1)).target=='ORG-8'
+    assert compile_query('complete details of email domain restriction',('requirements','',1)).sources==('JIRA','DOCUMENTS')
+    assert compile_query('jira details of email domain restriction and QA test cases',('requirements','',1)).sources==('JIRA','DOCUMENTS')
+    assert compile_query('jira details of email domain restriction',('requirements','',1),True).sources==('JIRA','DOCUMENTS','SOURCE_CODE')
+    assert compile_query('mapping details of primary email',('requirements','',1)).sources==('MAPPING',)
