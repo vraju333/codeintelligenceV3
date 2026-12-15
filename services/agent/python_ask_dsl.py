@@ -37,6 +37,16 @@ def compile_query(question, parsed, gap=False):
     if special:
         intent, target, sources = special
         return AskQuery(intent, target, 1, sources)
+    # Generic explicit operation grammar; no repository-specific vocabulary.
+    identifier = r'([A-Za-z_]\w*)'
+    for pattern, intent, sources in (
+        (r'(?:which|what|list|show) (?:python )?(?:methods|functions|source references) (?:reference|references|use|are using|for) '+identifier, 'symbol_references', ('SOURCE_CODE',)),
+        (r'(?:what is the |show |analyze )?impact of (?:changing|modifying|updating) '+identifier, 'symbol_impact', ('SOURCE_CODE','GIT','JIRA','DOCUMENTS','MAPPING','QA')),
+        (r'(?:show |give me )?([A-Z][A-Z0-9_]*-\d+) details(?: please)?', 'jira_details', ('GIT','JIRA','DOCUMENTS')),
+    ):
+        match = re.fullmatch(pattern, q, re.I)
+        if match:
+            return AskQuery(intent, match[1].upper() if intent == 'jira_details' else match[1], page, sources)
     # Explicit JIRA-only requests must not fall through to cross-source retrieval.
     # Keep historical, gap and mixed-source requests on their existing paths.
     if kind == 'requirements':

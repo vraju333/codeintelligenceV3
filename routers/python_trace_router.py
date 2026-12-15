@@ -44,6 +44,7 @@ def mappings(project_path: str, attribute: str):
 
 @router.get('/ask')
 def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000), db: Session=Depends(get_db)):
+    from services.agent.jira_evidence_links import attach_links
     project=scope(project_path); kind,target,page=parse_question(question)
     result=dict(project=project,question=question,intent=kind,implementation_verified=False,execution_verified=False)
     from services.agent.python_ask_dsl import compile_query
@@ -51,17 +52,31 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
     plan=compile_query(question,(kind,target,page),is_gap_question(question))
     result['retrieval_dsl']=plan.to_dict()
     result['intent']=plan.intent
+    if plan.intent == 'jira_details':
+        from services.agent.git_commit_links import attach_commit_links
+        from services.knowledge.cross_source_relevance import row_data
+        rows = db.query(JiraKnowledge).filter_by(project_path=project,jira_id=plan.target).all()
+        result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+        result['history'] = jira_history(_history_project(project),plan.target,plan.page)
+        attach_commit_links(project,result['history'])
+        documents.ensure_schema()
+        result['business_evidence'] = []
+        for item in documents.referenced_sections(project,{plan.target}):
+            row = row_data(item)
+            category = 'QA' if 'Test ID' in row else 'MAPPING' if 'Mapping ID' in row else 'REQUIREMENT'
+            result['business_evidence'].append(dict(item,evidence_category=category))
+        return attach_links(result)
     if plan.intent == 'file_history':
         from services.agent.file_history import file_history
         from services.agent.git_commit_links import attach_commit_links
         result['history'] = file_history(_history_project(project), plan.target, plan.page)
         attach_commit_links(project, result['history'])
-        return result
+        return attach_links(result)
     if plan.intent in ('attribute_mapping','qa_test_cases'):
         documents.ensure_schema()
         result['business_evidence']=documents.scoped_rows(project,plan.sources[0],plan.target)
         if plan.intent=='attribute_mapping': result['mappings']=mappings(project,plan.target)
-        return result
+        return attach_links(result)
     if plan.intent in ('literal_history','removal_reason','current_domain','symbol_references','symbol_impact','commit_comparison'):
         from services.agent.code_evidence_queries import literal_history, source_references, compare_commits
         from services.agent.git_commit_links import attach_commit_links
@@ -75,7 +90,22 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
                 keys = {k for c in history.get('commits',[]) for k in re.findall(r'\b[A-Z][A-Z0-9_]*-\d+\b',c.get('subject',''))}
                 rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(keys)).all() if keys else []
                 result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
-                result['functional_impact'] = dict(status=evidence['status'], scope='Direct static reference candidates; ticket links are historical associations, not verified downstream impact', affected_methods=evidence['references'], related_ticket_keys=sorted(keys), history_status=history.get('status'))
+                result['history'] = history
+                documents.ensure_schema()
+                result['business_evidence'] = documents.scoped_rows(project,'MAPPING',plan.target) + documents.scoped_rows(project,'QA',plan.target)
+                from services.knowledge.business_evidence import select_evidence
+                result['business_evidence'] += select_evidence(plan.target, documents.referenced_sections(project,keys), result['requirements'])
+                from services.knowledge.cross_source_relevance import ticket_keys
+                unique = {}
+                for item in result['business_evidence']:
+                    unique.setdefault((item.get('document'), item.get('version'), item.get('chunk')), item)
+                result['business_evidence'] = list(unique.values())
+                document_keys = {key for item in unique.values() for key in ticket_keys(item)}
+                additional = document_keys - keys
+                if additional:
+                    extra = db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(additional)).all()
+                    result['requirements'] += [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement,relationship='DOCUMENT_REFERENCE') for r in extra]
+                result['functional_impact'] = dict(status=evidence['status'], scope='Direct static reference candidates; ticket links are historical associations, not verified downstream impact', affected_methods=[r for r in evidence['references'] if r.get('owner_kind')=='method'], declarations=[r for r in evidence['references'] if r.get('owner_kind')=='declaration'], related_ticket_keys=sorted(keys), history_status=history.get('status'))
         elif plan.intent == 'current_domain':
             rows = db.query(JiraKnowledge).filter_by(project_path=project).all()
             requirements = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows if plan.target.lower() in (r.requirement or '').lower()]
@@ -93,7 +123,7 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
                 result['requirements'] = [dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
         if 'history' in result:
             attach_commit_links(project,result['history'])
-        return result
+        return attach_links(result)
     if plan.intent=='historical_change':
         result['history'] = _historical_search(project, plan.target, plan.page, logical=False, change=(plan.old_value, plan.new_value))
     elif kind=='jira':
@@ -118,7 +148,7 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
         if plan.sources == ('JIRA',) and re.fullmatch(r'[A-Z][A-Z0-9_]*-\d+', ticket):
             rows=db.query(JiraKnowledge).filter_by(project_path=project,jira_id=ticket).all()
             result['requirements']=[dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
-            return result
+            return attach_links(result)
         candidates=jira_knowledge_service.search(db,target,10,project_path=project)
         result['requirements']=select_candidates(candidates, query=target)
         result['retrieval_candidate_count']=len(candidates)
@@ -127,7 +157,7 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
         from services.agent.git_commit_links import attach_commit_links
         attach_commit_links(project, result["history"])
     if 'DOCUMENTS' not in plan.sources:
-        return result
+        return attach_links(result)
     documents.ensure_schema()
     result['document_candidates']=documents.search(project,target,10)
     if kind == 'requirements':
@@ -155,4 +185,4 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
             rows = db.query(JiraKnowledge).filter(JiraKnowledge.project_path == project, JiraKnowledge.jira_id.in_(requested)).all()
             requirements = [dict(jira_id=r.jira_id, title=r.title, requirement=r.requirement) for r in rows]
         result['implementation_gap'] = analyze(project, requirements)
-    return result
+    return attach_links(result)

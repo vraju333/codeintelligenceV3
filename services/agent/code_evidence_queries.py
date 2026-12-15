@@ -59,10 +59,12 @@ def source_references(project, symbol):
             if int(git('cat-file','-s',sha+':'+path))>500000:
                 return dict(result,reason='Static scan file size limit')
             tree=ast.parse(git('show',sha+':'+path).decode('utf-8-sig'))
+            normalize = lambda name: name.replace('_', '').casefold()
+            matches = lambda name: normalize(name) == normalize(symbol)
             aliases={symbol}
             for n in ast.walk(tree):
                 if isinstance(n,ast.ImportFrom):
-                    aliases.update(a.asname or a.name for a in n.names if a.name==symbol)
+                    aliases.update(a.asname or a.name for a in n.names if matches(a.name))
             class Visitor(ast.NodeVisitor):
                 def __init__(self): self.owner=[]
                 def visit_ClassDef(self,n):
@@ -70,11 +72,21 @@ def source_references(project, symbol):
                 def visit_FunctionDef(self,n):
                     self.owner.append(n.name); self.generic_visit(n); self.owner.pop()
                 visit_AsyncFunctionDef=visit_FunctionDef
+                def visit_AnnAssign(self,n):
+                    if isinstance(n.target,ast.Name) and matches(n.target.id):
+                        result['references'].append(dict(path=path,owner='.'.join(self.owner),line=n.lineno,symbol=symbol,expression=ast.unparse(n),reference_kind='DECLARATION'))
+                        if n.value: self.visit(n.value)
+                        self.visit(n.annotation)
+                    else: self.generic_visit(n)
                 def visit_Name(self,n):
-                    if self.owner and isinstance(n.ctx,ast.Load) and n.id in aliases:
+                    if self.owner and (n.id in aliases or matches(n.id)):
                         result['references'].append(dict(path=path,owner='.'.join(self.owner),line=n.lineno,symbol=n.id, expression=ast.unparse(n)))
+                def visit_keyword(self,n):
+                    if self.owner and n.arg and matches(n.arg):
+                        result['references'].append(dict(path=path,owner='.'.join(self.owner),line=n.lineno,symbol=n.arg,expression=ast.unparse(n),reference_kind='KEYWORD_ARGUMENT'))
+                    self.generic_visit(n)
                 def visit_Attribute(self,n):
-                    if self.owner and isinstance(n.ctx,ast.Load) and n.attr==symbol:
+                    if self.owner and matches(n.attr):
                         result['references'].append(dict(path=path,owner='.'.join(self.owner),line=n.lineno,symbol=n.attr, expression=ast.unparse(n)))
                     self.generic_visit(n)
             Visitor().visit(tree)
@@ -82,6 +94,7 @@ def source_references(project, symbol):
                 if ref['path'] != path:
                     continue
                 owners = [n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.lineno <= ref['line'] <= n.end_lineno]
+                ref['owner_kind'] = 'method' if owners else 'declaration'
                 if owners:
                     owner = min(owners,key=lambda n:n.end_lineno-n.lineno)
                     ref['decorators'] = [ast.unparse(d) for d in owner.decorator_list]

@@ -368,3 +368,12 @@ app.include_router(python_trace_router)
 
 from routers.python_hub_router import router as python_hub_router
 app.include_router(python_hub_router)
+
+from routers.ide_compatibility_router import router as ide_compatibility_router
+app.include_router(ide_compatibility_router)
+
+from routers.investigation_stream_router import router as investigation_stream_router
+app.include_router(investigation_stream_router)
+
+from routers.python_impact_graph_router import router as python_impact_graph_router
+app.include_router(python_impact_graph_router)
