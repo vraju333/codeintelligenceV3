@@ -37,12 +37,14 @@ def parse_question(question):
     match = re.fullmatch(r'(?:trace|show evidence for)\s+([A-Z][A-Z0-9_]*-\d+)', q, re.I)
     if match and page >= 1:
         return ('jira', match[1].upper(), page)
-    return ('requirements', question, 1)
+    return ('requirements', question, max(1,page))
 
 
-def jira_history(project, jira, page=1):
+def jira_history(project, jira, page=1, topic=None):
     from database import engine
     index.ensure_schema()
+    from services.knowledge.business_trace import historical_topic_match
+    keys = {jira} if isinstance(jira,str) else set(jira)
     key = location(project)
     with engine.begin() as db:
         db.exec_driver_sql('SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 1435))', (key,))
@@ -51,10 +53,12 @@ def jira_history(project, jira, page=1):
         if published is None:
             return {'status':'INDEX_REQUIRED','commits':[]}
         rows = db.exec_driver_sql('SELECT sha,subject,committed_epoch FROM ci_history_commits WHERE project_key=%s AND reachable ORDER BY committed_epoch DESC,sha',(key,))
-        candidates = [dict(sha=s,subject=t,committed_epoch=e) for s,t,e in rows if jira in KEY.findall(t)]
+        candidates = [dict(sha=s,subject=t,committed_epoch=e,jira_keys=sorted(set(KEY.findall(t)))) for s,t,e in rows if keys.intersection(KEY.findall(t)) or (topic and KEY.search(t) and historical_topic_match(t,topic))]
         selected = candidates[(page-1)*10:page*10]
         for commit in selected:
             files = db.exec_driver_sql('SELECT path,payload FROM ci_history_files WHERE project_key=%s AND sha=%s ORDER BY path',(key,commit['sha']))
             commit['files'] = [dict(path=p,changes=json.loads(zlib.decompress(b))[:100], truncated=len(json.loads(zlib.decompress(b)))>100) for p,b in files]
+    from services.agent.source_snapshot import attach_diffs
+    attach_diffs(project, selected)
     stale = published != snapshot or refs(project) != snapshot
-    return dict(status='STALE' if stale else ('FOUND' if candidates else 'NOT_FOUND'), commits=selected,total_commits=len(candidates),page=page,page_size=10,has_next=page*10<len(candidates),scope='Exact ticket in commit subject; static evidence, not proof of implementation')
+    return dict(status='STALE' if stale else ('FOUND' if candidates else 'NOT_FOUND'), commits=selected,total_commits=len(candidates),page=page,page_size=10,has_next=page*10<len(candidates),matched_jira_keys=sorted({k for c in candidates for k in c['jira_keys'] if k in keys or topic}),scope='Exact ticket in commit subject; static evidence, not proof of implementation')

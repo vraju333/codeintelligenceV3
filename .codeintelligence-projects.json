@@ -1,7 +1,9 @@
 {
   "projects": [
+    "D:\\AIlearning\\airflow",
     "D:\\AIlearning\\django",
     "D:\\AIlearning\\django-recovery-test",
+    "D:\\AIlearning\\kafka",
     "D:\\AIlearning\\organization-details"
   ]
 }

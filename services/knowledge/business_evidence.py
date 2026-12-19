@@ -8,6 +8,9 @@ def select_evidence(query,candidates,requirements):
         content=d['content']; ids=ticket_keys(d); row=row_data(d); label=content.splitlines()[0] if content else ''
         category='QA' if 'Test ID' in row or qa_text(label) else 'MAPPING' if row else 'REQUIREMENT'
         direct=query_relevant(query,d)
+        if row and category in ('QA','MAPPING'):
+            from services.agent.python_ask_dsl import row_match
+            direct = direct or bool(row_match(row,query,category)) or bool(ids & set(query.upper().split()))
         matching=[bykey[k] for k in ids if k in bykey and bykey[k].get('corroboration_status')=='TOPICAL_OVERLAP_ONLY']
         if not direct:
             if category=='REQUIREMENT':

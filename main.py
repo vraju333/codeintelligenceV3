@@ -288,52 +288,17 @@ app.include_router(
 )
 @app.on_event("startup")
 def startup():
-
-    #seed_scenarios()
-
-    initialization = {
-        "enabled": settings.AUTO_PROJECT_INITIALIZATION,
+    # Repository indexing is an explicit project operation, never a startup task.
+    # Ignore legacy AUTO_PROJECT_INITIALIZATION=true in existing installations.
+    app.state.project_initialization = {
+        "enabled": False,
         "status": "SKIPPED",
         "scan": None,
         "rag": None,
-        "error": None
+        "error": None,
+        "reason": "Repository indexing requires explicit registration or synchronization.",
     }
-
-    if settings.AUTO_PROJECT_INITIALIZATION:
-        try:
-            scan_result = scanner_service.scan()
-            initialization["scan"] = {
-                "project_path": scan_result.project_path,
-                "total_java_files": scan_result.total_java_files,
-                "total_classes": len(scan_result.classes)
-            }
-
-            rag_result = rag_service.index_project()
-            initialization["rag"] = rag_result
-
-            # Keep operation-level Scenario Registry in sync on automatic startup.
-            startup_db = SessionLocal()
-            try:
-                initialization["scenario_sync"] = (
-                    ScenarioService().sync_discovered_operations(startup_db)
-                )
-            finally:
-                startup_db.close()
-
-            initialization["status"] = "READY"
-
-            logger.info(
-                "Project initialization completed: %s Java files, %s RAG chunks",
-                scan_result.total_java_files,
-                rag_result.get("chunks")
-            )
-
-        except Exception as exc:
-            initialization["status"] = "ERROR"
-            initialization["error"] = str(exc)
-            logger.exception("Automatic project initialization failed")
-
-    app.state.project_initialization = initialization
+    logger.info("Startup repository indexing disabled; existing indexes preserved")
 
 
 @app.get("/health")
@@ -343,7 +308,7 @@ def health():
         app.state,
         "project_initialization",
         {
-            "enabled": settings.AUTO_PROJECT_INITIALIZATION,
+            "enabled": False,
             "status": "NOT_STARTED",
             "scan": None,
             "rag": None,

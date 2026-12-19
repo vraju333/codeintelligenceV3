@@ -13,7 +13,14 @@ def row_data(d):
     except (ValueError,IndexError): return {}
 def ticket_keys(d):
     s=d.get('content',''); lines=s.splitlines()
-    return set(TICKET.findall(str(row_data(d).get('JIRA','')))) if s.startswith('Worksheet:') else set(TICKET.findall(lines[0])) if lines else set()
+    if s.startswith('Worksheet:'):
+        return set(TICKET.findall(str(row_data(d).get('JIRA',''))))
+    if not lines: return set()
+    # A leading section locator before a pipe is not itself an explicit
+    # ticket reference when the heading supplies a separate referenced key.
+    heading,sep,body=lines[0].partition('|')
+    body_keys=set(TICKET.findall(body))
+    return body_keys if sep and body_keys else set(TICKET.findall(lines[0]))
 def qa_text(s):
     return bool(re.search(r'\b(?:regression (?:test|coverage)|test cases?|(?:positive and negative|add|write)\s+.*?tests?)\b',s or '',re.I))
 def topical(q,words):

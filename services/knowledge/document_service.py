@@ -85,29 +85,14 @@ class DocumentService:
             if substantive(d) and ticket_keys(d)&keys: out.append(d)
         return out
 
-    def scoped_rows(self, project, source, target):
-        """Structured row retrieval, without embedding or cross-source ranking."""
-        from services.agent.python_ask_dsl import row_match, mentions
-        from services.knowledge.cross_source_relevance import row_data, ticket_keys
-        if source not in ('MAPPING','QA'): raise ValueError('Unsupported source')
-        def payload(r):
-            return dict(project=project,document=r.document,version=r.version,chunk=r.ordinal,content=r.content,start_offset=r.start_offset,end_offset=r.end_offset)
-        keys=set()
+    def business_chunks(self, project):
+        """Load existing project chunks without changing their index or embeddings."""
         with self.engine.begin() as c:
-            if source=='QA':
-                # Resolve explicit requirement references internally, not as output evidence.
-                anchors=c.execute(text("SELECT document,version,ordinal,content,start_offset,end_offset FROM ci_python_knowledge_chunks WHERE project=:project AND content NOT LIKE 'Worksheet:%'"),dict(project=project))
-                for r in anchors:
-                    if mentions(r.content,target): keys.update(ticket_keys(payload(r)))
-                # Mapping constraints can anchor requirements whose prose omits the attribute.
-                anchors=c.execute(text("SELECT document,version,ordinal,content,start_offset,end_offset FROM ci_python_knowledge_chunks WHERE project=:project AND content LIKE 'Worksheet:%' AND content LIKE '%\"Mapping ID\"%'"),dict(project=project))
-                for r in anchors:
-                    d=payload(r)
-                    if row_match(row_data(d),target,'MAPPING'): keys.update(ticket_keys(d))
-            marker='Mapping ID' if source=='MAPPING' else 'Test ID'
-            rows=c.execute(text("SELECT document,version,ordinal,content,start_offset,end_offset FROM ci_python_knowledge_chunks WHERE project=:project AND content LIKE 'Worksheet:%' AND content LIKE :marker ORDER BY document,version,ordinal"),dict(project=project,marker='%"'+marker+'"%'))
-            out=[]
-            for r in rows:
-                d=payload(r); relationship=row_match(row_data(d),target,source,bool(keys & ticket_keys(d)))
-                if relationship: out.append(dict(d,evidence_category=source,matched_by=relationship,implementation_verified=False,execution_verified=False))
-        return out
+            rows=c.execute(text("SELECT document,version,ordinal,content,start_offset,end_offset FROM ci_python_knowledge_chunks WHERE project=:project ORDER BY document,version,ordinal"),dict(project=project))
+            return [dict(project=project,document=r.document,version=r.version,chunk=r.ordinal,content=r.content,start_offset=r.start_offset,end_offset=r.end_offset) for r in rows]
+
+    def scoped_rows(self, project, source, target, requirements=()):
+        """Structured row retrieval, without embedding or cross-source ranking."""
+        from services.knowledge.business_trace import scoped_business_rows
+        if source not in ('MAPPING','QA'): raise ValueError('Unsupported source')
+        return scoped_business_rows(project,source,target,self.business_chunks(project),requirements)

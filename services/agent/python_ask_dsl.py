@@ -9,6 +9,7 @@ class AskQuery:
     page: int
     sources: tuple[str, ...]
     origin: str = 'RULES'
+    owner: str = ''
     old_value: str | None = None
     new_value: str | None = None
     def to_dict(self):
@@ -18,7 +19,7 @@ class AskQuery:
         return data
 
 
-def compile_query(question, parsed, gap=False):
+def compile_query(question, parsed, gap=False, project=None):
     kind,target,page=parsed
     q=question.strip().rstrip('?.').strip()
     if gap and kind=='requirements':
@@ -30,6 +31,13 @@ def compile_query(question, parsed, gap=False):
         return AskQuery('historical_change', symbol, change_page, ('GIT',), old_value=old, new_value=new)
     from services.agent.file_history import parse_file_history
     file_query = parse_file_history(question)
+    if file_query and not file_query[0].lower().endswith(".py") and project is not None:
+        import subprocess
+        from services.agent.file_history import resolve_paths
+        try:
+            paths=subprocess.check_output(["git","-C",str(project),"ls-tree","-r","--name-only","HEAD"],text=True,timeout=5).splitlines()
+            if not resolve_paths(file_query[0], [p for p in paths if p.endswith(".py")]): file_query=None
+        except (OSError,subprocess.SubprocessError): file_query=None
     if file_query and kind != "jira":
         return AskQuery("file_history", file_query[0], file_query[1], ("GIT",))
     from services.agent.code_evidence_queries import special_route
@@ -55,23 +63,76 @@ def compile_query(question, parsed, gap=False):
             return AskQuery('requirements', m[1], page, ('JIRA',))
     for pattern,intent,source in [(r'(?:attribute )?mappings?(?: documents?| rules?| rows?| details)?', 'attribute_mapping','MAPPING'),(r'(?:qa )?test cases?|qa documents?','qa_test_cases','QA')]:
         m=re.fullmatch(r'(?:show |find |list |get )?(?:all )?(?:'+pattern+r')\s+(?:for|of|related to)\s+([\w.]+(?:[ -][\w.]+)*?)(?:\s+please)?',q,re.I)
-        if m and kind=='requirements': return AskQuery(intent,m[1],1,(source,))
+        if m and kind=='requirements': return AskQuery(intent,m[1],page,(source,))
     if kind=='jira' and re.search(r'\b(?:git|commits?|code changes|changed files|history)\b',q,re.I):
         return AskQuery(kind,target,page,('GIT','JIRA'))
     if kind=='symbol_jira': return AskQuery(kind,target,page,('GIT','JIRA'))
     if kind=='symbol': return AskQuery(kind,target,page,('GIT',))
-    return AskQuery(kind,target,page,('JIRA','DOCUMENTS') if kind=='requirements' else ('GIT','JIRA','DOCUMENTS'))
+    if kind == 'requirements':
+        from services.agent.python_intent import classify, validate, SOURCES
+        try:
+            intent, entity, owner = validate(classify(question), question)
+            # Keep the LLM's requested operation. If it selected topic history
+            # but the entire normalized target is an explicitly declared
+            # identifier, ground the retrieval against the actual source.
+            # No question-pattern classifier or repository vocabulary.
+            if intent == 'historical_topic' and project is not None:
+                from services.agent.code_evidence_queries import source_references
+                from services.agent.python_history_search import variants
+                candidate = '_'.join(entity.replace('-', ' ').split())
+                if candidate.isidentifier():
+                    names = variants(candidate)
+                    candidate = next((n for n in names if n == n.lower()), candidate)
+                    # A failed source lookup is not an LLM failure: retain
+                    # the original topic plan rather than guessing a symbol.
+                    try:
+                        evidence = source_references(project, candidate, owner)
+                    except (OSError, ValueError):
+                        evidence = {}
+                    from pathlib import PurePosixPath
+                    declarations=[d for d in evidence.get('declarations',[])
+                                  if not any(part.lower() in {'test','tests','testing','fixtures','mocks','benchmarks'} for part in PurePosixPath(d.get('path','')).parts[:-1])
+                                  and not PurePosixPath(d.get('path','')).stem.lower().startswith('test_')]
+                    if declarations:
+                        intent, entity = 'symbol', candidate
+            return AskQuery(intent, entity, page, SOURCES[intent], origin='LLM', owner=owner)
+        except Exception:
+            return AskQuery('intent_unavailable', target, page, (), origin='LLM_UNAVAILABLE')
+    return AskQuery(kind,target,page,('GIT','JIRA','DOCUMENTS'))
+
+
+def business_match(value, target):
+    """Match meaningful topic tokens or a complete field name, not substrings."""
+    from services.jira.relevance import tokens
+    qualifier = {'validation', 'validations', 'mapping', 'mappings', 'test', 'tests', 'cases', 'scenario', 'scenarios'}
+    query = tokens(target)
+    meaningful = [w for w in query if w not in qualifier]
+    if not meaningful: return False
+    if len(meaningful)==len(query):
+        return mentions(value,target)
+    words=tokens(str(value))
+    return any(words[i:i+len(meaningful)]==meaningful for i in range(len(words)))
+
+
+def mapping_field_match(value, target):
+    from services.jira.relevance import tokens
+    if normalized(value)==normalized(target): return True
+    # Broad single-word targets match identifier components; compound named
+    # fields must match the full identifier, not another field with a suffix.
+    query=[w for w in tokens(target) if w not in {'validation','validations','mapping','mappings'}]
+    return bool(query and (normalized(value)==''.join(query) or (len(query)==1 and query[0] in tokens(str(value)))))
 
 
 def normalized(value): return re.sub(r'[^a-z0-9]','',str(value).lower())
 
 def row_match(row, target, source, linked=False):
+    if not normalized(target): return None
     if source=='MAPPING':
         if not row.get('Mapping ID'): return None
-        if normalized(target) in (normalized(row.get('Source attribute','')),normalized(row.get('Target attribute',''))): return 'DIRECT'
-        if mentions(row.get('Transformation / constraint',''),target): return 'DEPENDENT'
+        if any(mapping_field_match(row.get(k,''),target) for k in ('Source attribute','Target attribute')): return 'DIRECT'
+        if business_match(row.get('Transformation / constraint',''),target): return 'DEPENDENT'
     elif source=='QA' and row.get('Test ID'):
-        if any(mentions(row.get(k,''),target) for k in ('Scenario','Input','Expected result','Attribute')): return 'DIRECT'
+        if any(business_match(row.get(k,''),target) for k in ('Scenario','Input','Expected result','Attribute','Test case','Preconditions','Steps','Actual result')): return 'DIRECT'
         if linked: return 'REQUIREMENT_REFERENCE'
     return None
 

@@ -22,7 +22,9 @@ def test_mapping_paraphrases():
                 assert (plan.intent,plan.target,plan.sources)==('attribute_mapping',target,('MAPPING',))
 
 
-def test_jira_only_scope():
+def test_jira_only_scope(monkeypatch):
+    # Mixed and general requests use the configured LLM; isolate provider availability.
+    monkeypatch.setattr("services.agent.python_intent.classify", lambda q: dict(intent="requirements", target="email domain restriction"))
     for question in ('jira details of email domain restriction', 'Show JIRAs related to email domain restriction', 'get jira tickets for email domain restriction please', 'JIRA issues about email domain restriction'):
         plan=compile_query(question,('requirements',question,1))
         assert (plan.intent,plan.target,plan.sources)==('requirements','email domain restriction',('JIRA',))
@@ -31,3 +33,9 @@ def test_jira_only_scope():
     assert compile_query('jira details of email domain restriction and QA test cases',('requirements','',1)).sources==('JIRA','DOCUMENTS')
     assert compile_query('jira details of email domain restriction',('requirements','',1),True).sources==('JIRA','DOCUMENTS','SOURCE_CODE')
     assert compile_query('mapping details of primary email',('requirements','',1)).sources==('MAPPING',)
+
+
+def test_unavailable_intent_is_explicit(monkeypatch):
+    def unavailable(q): raise OSError('provider unavailable')
+    monkeypatch.setattr('services.agent.python_intent.classify',unavailable)
+    assert compile_query('inspect field',('requirements','inspect field',1)).intent=='intent_unavailable'

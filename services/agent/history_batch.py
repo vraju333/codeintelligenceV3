@@ -49,6 +49,34 @@ class HistoricalSources:
             raise EOFError('Incomplete Git blob')
         return header[0], data
 
+    def read_blob(self, revision, path, *, deadline):
+        """Reuse the read-only batch pipe for query-time source verification."""
+        expression = revision + ':' + path
+        from time import monotonic
+        remaining = min(self.timeout, deadline-monotonic())
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("historical blob budget", remaining)
+        if '\n' not in expression and '\r' not in expression:
+            future = self.executor.submit(self._request, expression)
+            try:
+                return future.result(timeout=remaining)
+            except (TimeoutError, OSError, ValueError, EOFError):
+                if self.process is not None and self.process.poll() is None:
+                    self.process.kill()
+                try:
+                    future.result()
+                except Exception:
+                    pass
+                self._close_process()
+        remaining = deadline-monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("historical blob budget", remaining)
+        raw = subprocess.check_output(['git','-C',str(self.project),'show',expression],
+                                      stderr=subprocess.DEVNULL,timeout=remaining)
+        # Fallback cache identity is a content digest, not a Git object claim.
+        import hashlib
+        return hashlib.sha256(raw).hexdigest().encode(), raw
+
     def load(self, revision, path, *, qualified=False, deadline=None):
         from time import monotonic
         remaining = self.timeout if deadline is None else min(self.timeout, deadline-monotonic())

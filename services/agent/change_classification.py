@@ -101,8 +101,18 @@ def enrich_page(project, commits, budget=2.0):
         return cache[key]
     for commit in commits:
         classified = {}
+        root = False
+        if monotonic() < deadline:
+            try:
+                parents=subprocess.check_output(['git','-C',str(project),'rev-list','--parents','-n','1',commit['sha']],stderr=subprocess.DEVNULL,timeout=max(.001,deadline-monotonic())).split()
+                root=len(parents)==1
+            except (OSError,subprocess.SubprocessError):
+                pass
         for match in commit['matches']:
             match['change_classification'] = UNKNOWN
+            if root and match.get('line','').startswith('+') and match.get('path','').endswith('.py'):
+                match['change_classification']='ROOT_SNAPSHOT_ADDITION'
+                continue
             owner = re.search(r'\[CI_AST_OWNER:([^\]]+)\]', match['hunk'])
             path = match['path']
             if not owner or not path.endswith('.py') or monotonic() >= deadline:

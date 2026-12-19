@@ -88,3 +88,53 @@ def recover(project, db, key, groups, names, file_rows, jira_only, key_pattern, 
         finally:
             rows.close()
     return not incomplete
+
+
+def recover_scoped(db,key,groups,names,file_rows,jira_only,key_pattern,scoped,budget=20,max_commits=1500,max_rows=500000):
+    """Recover class-owned multiline assignments from existing indexed hunks.
+
+    Seed only proven assignment declarations; keyword arguments and references
+    do not cause whole-file history scans. Reuse the class verifier's batched
+    blob cache; no Git diff subprocess for each historical file.
+    """
+    canonical=names[0] if names else ''
+    names=set(names)
+    deadline=monotonic()+budget
+    incomplete=False
+    paths=set()
+    for sha,c in groups.items():
+        for m in c['matches']:
+            if m['kind']!='ASSIGNMENT_CANDIDATE' or m['path'] in paths or not m['path'].endswith('.py'): continue
+            if monotonic()>=deadline or scoped.remaining<=0:return False
+            try:
+                if scoped.assignment_names(sha,m['path'],m['hunk'],m['line'],names):
+                    paths.add(m['path'])
+            except (OSError,subprocess.SubprocessError,UnicodeError,SyntaxError,ValueError,RecursionError):
+                incomplete=True
+    examined=rows_examined=0
+    for path in sorted(paths):
+        rows=file_rows(db,key,path)
+        seen=set()
+        try:
+            for sha,subject,stamp,_,hunk,line in rows:
+                if jira_only and not key_pattern.search(subject):continue
+                rows_examined+=1
+                if sha not in seen:
+                    seen.add(sha);examined+=1
+                if examined>max_commits or rows_examined>max_rows or monotonic()>=deadline or scoped.remaining<=0:return False
+                try:
+                    owned=scoped.assignment_names(sha,path,hunk,line,names)
+                except (OSError,subprocess.SubprocessError,UnicodeError,SyntaxError,ValueError,RecursionError):
+                    incomplete=True;continue
+                for name in sorted(owned):
+                    c=groups.setdefault(sha,dict(sha=sha,subject=subject,committed_epoch=stamp,jira_keys=key_pattern.findall(subject),matches=[]))
+                    base=hunk.split(' [CI_',1)[0]
+                    if any(m['path']==path and m['line']==line and m['hunk'].split(' [CI_',1)[0]==base and m['matched_symbol']==name for m in c['matches']):continue
+                    p=PurePosixPath(path.lower())
+                    test=any(x in {'test','tests','testing','fixtures','mocks','benchmarks'} for x in p.parts[:-1]) or p.stem.startswith('test_') or p.stem.endswith('_test') or p.stem in {'tests','conftest'}
+                    m=dict(path=path,hunk=hunk+' [CI_ASSIGNMENT_OWNER:'+name+']',line=line,kind='TEST_REFERENCE' if test else 'ASSIGNMENT_CANDIDATE',matched_symbol=name,name_variant_candidate=name!=canonical)
+                    if scoped.verify_record(sha,m):
+                        c['matches'].append(m)
+        finally:
+            rows.close()
+    return not incomplete
