@@ -31,7 +31,7 @@ def name_status(raw):
     return output
 
 
-def ticket_file_comparison(git, candidates, keys):
+def ticket_file_comparison(git, candidates, keys, *, include_patches=True):
     """File overlap across all verified ticket candidates, not one range page.
 
     Use each commit's first-parent changes, with renames represented as old
@@ -63,6 +63,9 @@ def ticket_file_comparison(git, candidates, keys):
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return dict(status='UNAVAILABLE', reason='Unable to establish complete ticket file membership.')
 
+    if not include_patches:
+        return result
+
     # Read common files first; then unique files. Each file patch is a real
     # Git show against the named commit's first parent, never a net diff.
     for path in result['common_files'] + sorted(a ^ b):
@@ -88,7 +91,7 @@ def ticket_file_comparison(git, candidates, keys):
     return result
 
 
-def compare_jiras(repo, first, second, page=1):
+def compare_jiras(repo, first, second, page=1, *, ticket_scope_only=False):
     keys = (first, second)
     result=dict(status='UNAVAILABLE',commits=[],total_commits=0,page=page,page_size=10,has_next=False,
                 comparison_scope='Latest unambiguous ticket commits reachable from committed HEAD. Range excludes the earlier endpoint and includes the later endpoint; net diff compares their trees.',
@@ -124,6 +127,12 @@ def compare_jiras(repo, first, second, page=1):
         if any(len(v)>MAX_CANDIDATES for v in candidates.values()):
             result['status']='AMBIGUOUS_BOUNDARY'
             comparison['reason']='Ticket has too many candidate commits to verify a unique latest boundary.'
+            return result
+        if ticket_scope_only:
+            # New symbol/QA comparison needs ticket membership, not an expensive
+            # interval scan or display patches. Existing range API is unchanged.
+            comparison['ticket_file_comparison']=ticket_file_comparison(git,candidates,keys,include_patches=False)
+            result.update(status='FOUND',comparison_scope='Verified exact ticket commit membership from committed HEAD; no intervening range requested.')
             return result
         endpoints=[]
         for key, commits in candidates.items():

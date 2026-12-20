@@ -67,6 +67,23 @@ def ask(project_path: str, question: str=Query(...,min_length=1,max_length=2000)
         from services.agent.git_commit_links import attach_commit_links
         attach_commit_links(project,result['history'])
         return attach_links(result)
+    if plan.intent in ('jira_code_comparison','jira_regression_comparison'):
+        from services.agent.jira_range import compare_jiras
+        from services.agent.jira_symbol_comparison import compare_symbols
+        keys=plan.target.split(',')
+        repo=_history_project(project)
+        # Ticket member snapshots only; do not rerun intermediate range patch retrieval.
+        ticket_scope=compare_jiras(repo,*keys,ticket_scope_only=True)
+        result['jira_comparison_scope']=ticket_scope
+        result['jira_code_comparison']=compare_symbols(repo,ticket_scope,keys)
+        rows=db.query(JiraKnowledge).filter(JiraKnowledge.project_path==project,JiraKnowledge.jira_id.in_(keys)).all()
+        result['requirements']=[dict(jira_id=r.jira_id,title=r.title,requirement=r.requirement) for r in rows]
+        result['missing_jira_keys']=sorted(set(keys)-{r.jira_id for r in rows})
+        if plan.intent=='jira_regression_comparison':
+            from services.knowledge.jira_regression_comparison import compare_existing_qa
+            documents.ensure_schema()
+            result['jira_regression_comparison']=compare_existing_qa(project,keys,documents.business_chunks(project),result['jira_code_comparison'])
+        return attach_links(result)
     if plan.intent == 'jira_comparison':
         from services.agent.jira_range import compare_jiras
         from services.agent.git_commit_links import attach_commit_links

@@ -14,6 +14,8 @@ SOURCES = {
     'jira_details': ('GIT','JIRA','DOCUMENTS'),
     'topic_jira_history': ('JIRA','GIT','DOCUMENTS'),
     'mapping_gap_analysis': ('MAPPING',), 'jira_comparison': ('GIT','JIRA'),
+    'jira_code_comparison': ('GIT','JIRA','SOURCE_CODE'),
+    'jira_regression_comparison': ('GIT','JIRA','SOURCE_CODE','MAPPING','QA'),
 }
 
 def classify(question):
@@ -33,7 +35,11 @@ def classify(question):
         'Requirement versus implementation uses requirement_gap_analysis. Requirements is for business requirements only. File history requires a Python path. '
         'For document, QA and business topic intents retain the requested topic in natural language, not a guessed source identifier. '
         'Exact ticket implementation details use jira_details with the ticket key. '
-        'For commits or changes between two distinct JIRAs use jira_comparison, with target containing two keys separated by a comma in requested order. '
+        'For commits or file changes between two distinct JIRAs use jira_comparison. '
+        'For comparing methods, functions or attributes changed by two JIRAs use jira_code_comparison. '
+        'For comparing existing QA/test cases between two JIRAs or identifying possible regression candidates of one JIRA due to the other, use jira_regression_comparison. '
+        'For all three comparison intents target contains exactly two explicit ticket keys separated by a comma. For regression comparison order the existing-test ticket first and the change ticket second, as requested; otherwise use the stated order. Never invent a ticket. '
+        'A single-ticket QA request remains qa_test_cases; a commits-between-JIRAs question remains jira_comparison. '
         'Examples: "Is account number available in Billing?" -> {"intent":"current_attribute","target":"account_number","owner":""}; '
         '"What fields are available in Billing?" -> {"intent":"attribute_listing","target":"*","owner":""}; '
         '"Is accountNumber in the Invoice class?" -> {"intent":"current_attribute","target":"account_number","owner":"Invoice"}; '
@@ -43,6 +49,8 @@ def classify(question):
         '"Find historical JIRAs related to address validation" -> {"intent":"topic_jira_history","target":"address validation","owner":""}; '
         '"Show complete implementation details of APP-12" -> {"intent":"jira_details","target":"APP-12","owner":""}; '
         '"Show commits between APP-12 and APP-15" -> {"intent":"jira_comparison","target":"APP-12,APP-15","owner":""}. '
+        '"Compare methods and attributes changed by APP-12 and APP-15" -> {"intent":"jira_code_comparison","target":"APP-12,APP-15","owner":""}; '
+        '"If I implement APP-15 which existing APP-12 test cases could be impacted?" -> {"intent":"jira_regression_comparison","target":"APP-12,APP-15","owner":""}. '
         'Do not invent entities. Question: '+json.dumps(question))
     provider = (settings.LLM_PROVIDER or 'ollama').lower()
     if provider == 'ollama':
@@ -76,13 +84,16 @@ def validate(data, question=None):
     target=target.strip()
     if not target or (target=='*' and intent!='attribute_listing'):
         raise ValueError('Invalid target')
-    if intent in ('jira_details','jira_comparison'):
+    if intent in ('jira_details','jira_comparison','jira_code_comparison','jira_regression_comparison'):
         from services.agent.history_index import KEY
         keys=[k.strip().upper() for k in target.split(',')]
-        if len(keys)!=(2 if intent=='jira_comparison' else 1) or len(set(keys))!=len(keys) or not all(KEY.fullmatch(k) for k in keys):
+        if len(keys)!=(1 if intent=='jira_details' else 2) or len(set(keys))!=len(keys) or not all(KEY.fullmatch(k) for k in keys):
             raise ValueError('Invalid ticket target')
         if question is not None and not set(keys)<=set(KEY.findall(question.upper())):
             raise ValueError('Ticket not present in question')
+        if intent in ('jira_code_comparison','jira_regression_comparison') and question is not None and set(keys)!=set(KEY.findall(question.upper())):
+            raise ValueError('Comparison requires exactly the two requested ticket keys')
+        if intent in ('jira_code_comparison','jira_regression_comparison'): owner=''
         target=','.join(keys)
     if intent in ('symbol','symbol_jira','symbol_references','symbol_impact','current_attribute'):
         target = '_'.join(target.strip().split())

@@ -22,7 +22,10 @@ class AskQuery:
 def compile_query(question, parsed, gap=False, project=None):
     kind,target,page=parsed
     q=question.strip().rstrip('?.').strip()
-    if gap and kind=='requirements':
+    from services.agent.history_index import KEY
+    # Multi-ticket requests must reach the structured planner rather than
+    # the legacy single-requirement gap shortcut. Only extract ticket entities.
+    if gap and kind=='requirements' and len(set(KEY.findall(q.upper())))<2:
         return AskQuery('requirement_gap_analysis',target,page,('JIRA','DOCUMENTS','SOURCE_CODE'))
     from services.agent.historical_change import parse_change
     change = parse_change(question)
